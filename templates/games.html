@@ -1,0 +1,222 @@
+{% extends "base.html" %}
+
+{% block title %}Games - Anti Sniper{% endblock %}
+
+{% block content %}
+        <div class="content">
+
+            <h1 class="page-title">GAMES</h1>
+
+            <div class="stats">
+                <div class="stat-card">
+                    <div class="stat-label">TOTAL GAMES</div>
+                    <div class="stat-value">{{ games|length }}</div>
+                </div>
+            </div>
+
+            <section class="section">
+
+                <div class="section-header">
+                    <div class="section-title">RECENT GAMES</div>
+                </div>
+
+                <div class="search-container">
+                    <input
+                        type="text"
+                        id="searchInput"
+                        class="search-input"
+                        placeholder="Search by mode, map, server or submitter..."
+                        autocomplete="off"
+                        aria-label="Search games"
+                    >
+                </div>
+
+                <div class="table-wrapper">
+                    <table>
+                        <thead>
+                            <tr>
+                                <th>TIME (UTC)</th>
+                                <th>MODE</th>
+                                <th>MAP</th>
+                                <th>PLAYERS</th>
+                                <th>WINNER</th>
+                                <th>SUBMITTED BY</th>
+                            </tr>
+                        </thead>
+
+                        <tbody id="gameTable">
+
+                            {% for game in games %}
+                                <tr
+                                    class="player-row game-row"
+                                    data-id="{{ game.id }}"
+                                    data-search="{{ (game.mode ~ ' ' ~ game.map ~ ' ' ~ game.server ~ ' ' ~ game.submitted_by ~ ' ' ~ game.winner)|lower }}"
+                                >
+                                    <td>{{ game.timestamp }}</td>
+                                    <td><span class="tag">{{ game.mode or '?' }}</span></td>
+                                    <td>{{ game.map or '?' }}</td>
+                                    <td>{{ game.player_count }}</td>
+                                    <td>{{ game.winner or '-' }}</td>
+                                    <td>{{ game.submitted_by or '-' }}</td>
+                                </tr>
+                            {% else %}
+                                <tr class="empty-row">
+                                    <td colspan="6" class="empty-state">
+                                        No games submitted yet.
+                                    </td>
+                                </tr>
+                            {% endfor %}
+
+                        </tbody>
+                    </table>
+                </div>
+
+            </section>
+        </div>
+{% endblock %}
+
+{% block modals %}
+    <!-- GAME DETAILS MODAL -->
+
+    <div class="modal" id="gameModal">
+        <div class="modal-box game-modal-box">
+
+            <div class="modal-header">
+                <h2>GAME</h2>
+                <button
+                    class="close-btn"
+                    onclick="closeModal('gameModal')"
+                    aria-label="Close"
+                >&times;</button>
+            </div>
+
+            <div class="modal-body" id="gameContent"></div>
+
+        </div>
+    </div>
+{% endblock %}
+
+{% block scripts %}
+        // GAME SEARCH
+
+        const gameRows = Array.from(document.querySelectorAll(".game-row"));
+
+        document.getElementById("searchInput").addEventListener("input", function () {
+            const query = this.value.toLowerCase().trim();
+            gameRows.forEach(row => {
+                row.hidden = !row.dataset.search.includes(query);
+            });
+        });
+
+        // GAME DETAILS
+
+        function el(tag, className, text) {
+            const element = document.createElement(tag);
+            if (className) element.className = className;
+            if (text !== undefined) element.textContent = text ?? "-";
+            return element;
+        }
+
+        function detail(label, value) {
+            const card = el("div", "profile-detail");
+            const content = el("div", "detail-content");
+            content.append(
+                el("div", "detail-label", label),
+                el("div", "detail-value", value === null || value === undefined || value === "" ? "N/A" : String(value))
+            );
+            card.appendChild(content);
+            return card;
+        }
+
+        function renderGame(game) {
+            const content = document.getElementById("gameContent");
+            content.innerHTML = "";
+
+            const details = el("div", "profile-details");
+            details.append(
+                detail("MODE", game.mode),
+                detail("MAP", game.map),
+                detail("SERVER", game.server),
+                detail("WINNER", game.winner),
+                detail("STARTED (UTC)", game.started_at),
+                detail("ENDED (UTC)", game.ended_at),
+                detail("SUBMITTED BY", game.submitted_by),
+                detail("GAME ID", game.id)
+            );
+            content.appendChild(details);
+
+            const wrapper = el("div", "table-wrapper game-players");
+            const table = el("table");
+            const head = el("thead");
+            const headRow = el("tr");
+            ["PLAYER", "TEAM", "FINALS", "KILLS", "BEDS", "DEATHS", "FD", "TAG"].forEach(h => headRow.appendChild(el("th", "", h)));
+            head.appendChild(headRow);
+
+            const body = el("tbody");
+            if (game.players.length === 0) {
+                const row = el("tr");
+                const cell = el("td", "empty-state", "No players in this game.");
+                cell.colSpan = 8;
+                row.appendChild(cell);
+                body.appendChild(row);
+            }
+
+            game.players.forEach(p => {
+                const row = el("tr");
+
+                const playerCell = el("td");
+                const wrap = el("div", "player-cell");
+                const img = el("img", "player-head");
+                img.src = getPlayerHead(p.uuid || p.username);
+                img.onerror = function () { this.onerror = null; this.src = defaultHead; };
+                img.alt = "";
+                wrap.append(img, el("span", "player-name", p.username));
+                playerCell.appendChild(wrap);
+
+                const tagCell = el("td");
+                if (p.tag) {
+                    const badge = el("span", "tag", p.tag);
+                    if (p.notes) badge.title = p.notes;
+                    tagCell.appendChild(badge);
+                } else {
+                    tagCell.textContent = "-";
+                }
+
+                row.append(
+                    playerCell,
+                    el("td", "", p.team),
+                    el("td", "", p.finals),
+                    el("td", "", p.kills),
+                    el("td", "", p.beds),
+                    el("td", "", p.deaths),
+                    el("td", "", p.fd === null || p.fd === undefined ? "-" : (p.fd ? "yes" : "no")),
+                    tagCell
+                );
+                body.appendChild(row);
+            });
+
+            table.append(head, body);
+            wrapper.appendChild(table);
+            content.appendChild(wrapper);
+
+            const footer = el("div", "modal-footer");
+            const close = el("button", "btn btn-gray", "CLOSE");
+            close.onclick = () => closeModal("gameModal");
+            footer.appendChild(close);
+            content.appendChild(footer);
+        }
+
+        gameRows.forEach(row => {
+            row.addEventListener("click", async function () {
+                try {
+                    const response = await fetch(`/games/query/${encodeURIComponent(this.dataset.id)}`);
+                    const game = await response.json();
+                    if (!response.ok) throw new Error(game.message || "Failed to load game.");
+                    renderGame(game);
+                    openModal("gameModal");
+                } catch (error) {
+                    console.error("Could not load game:", error);
+                }
+            });
+        });
+{% endblock %}

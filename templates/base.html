@@ -1,0 +1,351 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>{% block title %}Anti Sniper Blacklist{% endblock %}</title>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}">
+</head>
+
+<body
+    data-current-user="{{ session.get('username', '') }}"
+    data-default-head="{{ url_for('static', filename='player_heads/default.png') }}"
+>
+
+    <aside class="sidebar">
+        <div class="logo">
+            ANTI SNIPER<br>
+            BLACKLIST
+        </div>
+
+        <a href="{{ url_for('home') }}" class="nav-link {{ 'active' if active_page == 'blacklist' }}">
+            BLACKLIST
+        </a>
+
+        <a href="{{ url_for('games') }}" class="nav-link {{ 'active' if active_page == 'games' }}">
+            GAMES
+        </a>
+    </aside>
+
+    <main class="main">
+
+        <header class="topbar">
+            <div class="top-right">
+
+                <div class="user-display">
+                    <img
+                        class="user-head"
+                        src="https://api.mcheads.org/head/{{ session.get('username', 'default')|urlencode }}/32"
+                        onerror="this.onerror=null; this.src=document.body.dataset.defaultHead;"
+                        alt="Player head"
+                    >
+                    <span>{{ session.get('username', 'Player') }}</span>
+                </div>
+
+                <button
+                    class="btn btn-gray"
+                    onclick="openModal('settingsModal')"
+                >
+                    SETTINGS
+                </button>
+
+                <button
+                    class="btn btn-blue"
+                    onclick="openModal('whitelistModal')"
+                >
+                    WHITELIST USER
+                </button>
+
+                <button
+                    class="btn btn-gray"
+                    onclick="window.location.href='{{ url_for('logout') }}'"
+                >
+                    LOGOUT
+                </button>
+
+            </div>
+        </header>
+
+{% block content %}{% endblock %}
+    </main>
+
+{% block modals %}{% endblock %}
+
+    <!-- WHITELIST MODAL -->
+
+    <div class="modal" id="whitelistModal">
+        <div class="modal-box">
+
+            <div class="modal-header">
+                <h2>WHITELIST USER</h2>
+                <button
+                    class="close-btn"
+                    onclick="closeModal('whitelistModal')"
+                    aria-label="Close"
+                >&times;</button>
+            </div>
+
+            <div class="modal-body">
+
+                <div id="whitelistMessage" class="message"></div>
+
+                <form id="whitelistForm">
+
+                    <div class="form-group">
+                        <label>USERNAME</label>
+                        <input
+                            type="text"
+                            name="username"
+                            class="form-control"
+                            required
+                        >
+                    </div>
+
+                    <div class="form-group">
+                        <label>PASSWORD</label>
+                        <input
+                            type="password"
+                            name="password"
+                            class="form-control"
+                            required
+                        >
+                    </div>
+
+                    <div class="modal-footer">
+                        <button
+                            type="button"
+                            class="btn btn-gray"
+                            onclick="closeModal('whitelistModal')"
+                        >
+                            CANCEL
+                        </button>
+
+                        <button type="submit" class="btn btn-blue">
+                            WHITELIST
+                        </button>
+                    </div>
+
+                </form>
+            </div>
+        </div>
+    </div>
+
+    <!-- SETTINGS MODAL -->
+
+    <div class="modal" id="settingsModal">
+        <div class="modal-box">
+
+            <div class="modal-header">
+                <h2>SETTINGS</h2>
+                <button
+                    class="close-btn"
+                    onclick="closeModal('settingsModal')"
+                    aria-label="Close"
+                >&times;</button>
+            </div>
+
+            <div class="modal-body">
+
+                <div id="settingsMessage" class="message"></div>
+
+                <div class="form-group">
+                    <label>API KEY</label>
+                    <div class="key-row">
+                        <input
+                            type="text"
+                            id="apiKeyField"
+                            class="form-control"
+                            readonly
+                            placeholder="{{ 'Key active. Generate a new one if you lost it.' if has_api_key else 'No API key yet' }}"
+                        >
+                        <button type="button" class="btn btn-gray" id="copyKeyBtn" disabled>COPY</button>
+                    </div>
+                    <div class="key-hint">
+                        Send it in the <code>api-key</code> header. The key is only shown once, and
+                        generating a new one replaces the old one.
+                    </div>
+                </div>
+
+                <div class="modal-footer">
+                    <button
+                        type="button"
+                        class="btn btn-gray"
+                        onclick="closeModal('settingsModal')"
+                    >
+                        CLOSE
+                    </button>
+
+                    <button type="button" class="btn btn-blue" id="generateKeyBtn">
+                        GENERATE KEY
+                    </button>
+                </div>
+
+            </div>
+        </div>
+    </div>
+
+    <script>
+        const currentUser = document.body.dataset.currentUser || "";
+        const defaultHead = document.body.dataset.defaultHead;
+
+        // PLAYER HEAD URL
+
+        function getPlayerHead(username) {
+            return `https://api.mcheads.org/head/${encodeURIComponent(username)}/32`;
+        }
+
+        // MODALS
+
+        function openModal(id) {
+            document.getElementById(id).classList.add("open");
+        }
+
+        function closeModal(id) {
+            document.getElementById(id).classList.remove("open");
+        }
+
+        document.querySelectorAll(".modal").forEach(modal => {
+            modal.addEventListener("click", event => {
+                if (event.target === modal) {
+                    modal.classList.remove("open");
+                }
+            });
+        });
+
+        document.addEventListener("keydown", event => {
+            if (event.key === "Escape") {
+                document.querySelectorAll(".modal.open").forEach(modal => {
+                    modal.classList.remove("open");
+                });
+            }
+        });
+
+        // MESSAGES
+
+        function showMessage(id, message, type) {
+            const element = document.getElementById(id);
+            element.textContent = message;
+            element.className = `message ${type}`;
+        }
+
+        // WHITELIST USER
+
+        document.getElementById("whitelistForm").addEventListener(
+            "submit",
+            async function (event) {
+
+                event.preventDefault();
+
+                const form = event.target;
+                const formData = new FormData(form);
+
+                const payload = {
+                    username: formData.get("username"),
+                    password: formData.get("password")
+                };
+
+                try {
+
+                    const response = await fetch("/whitelist_user", {
+                        method: "POST",
+                        headers: {
+                            "Content-Type": "application/json"
+                        },
+                        body: JSON.stringify(payload)
+                    });
+
+                    const result = await response.json();
+
+                    if (!response.ok) {
+                        throw new Error(
+                            result.message || result.error || "Failed to whitelist user."
+                        );
+                    }
+
+                    showMessage(
+                        "whitelistMessage",
+                        "User whitelisted successfully!",
+                        "success"
+                    );
+
+                    form.reset();
+
+                    setTimeout(function () {
+
+                        closeModal("whitelistModal");
+
+                        document.getElementById(
+                            "whitelistMessage"
+                        ).className = "message";
+
+                    }, 1000);
+
+                } catch (error) {
+
+                    showMessage(
+                        "whitelistMessage",
+                        error.message,
+                        "error"
+                    );
+
+                }
+            }
+        );
+
+
+        // API KEY
+
+        const apiKeyField = document.getElementById("apiKeyField");
+        const copyKeyBtn = document.getElementById("copyKeyBtn");
+
+        document.getElementById("generateKeyBtn").addEventListener(
+            "click",
+            async function () {
+
+                if (apiKeyField.placeholder.startsWith("Key active") &&
+                    !confirm("Generate a new key? Your current key will stop working.")) {
+                    return;
+                }
+
+                try {
+
+                    const response = await fetch("{{ url_for('generate_api_key') }}", {
+                        method: "POST"
+                    });
+
+                    const result = await response.json();
+
+                    if (!response.ok) {
+                        throw new Error(result.message || "Failed to generate key.");
+                    }
+
+                    apiKeyField.value = result.api_key;
+                    apiKeyField.placeholder = "Key active. Generate a new one if you lost it.";
+                    copyKeyBtn.disabled = false;
+                    apiKeyField.select();
+
+                    showMessage(
+                        "settingsMessage",
+                        "New key generated. Copy it now, it won't be shown again.",
+                        "success"
+                    );
+
+                } catch (error) {
+
+                    showMessage("settingsMessage", error.message, "error");
+
+                }
+            }
+        );
+
+        copyKeyBtn.addEventListener("click", async function () {
+            await navigator.clipboard.writeText(apiKeyField.value);
+            copyKeyBtn.textContent = "COPIED";
+            setTimeout(() => copyKeyBtn.textContent = "COPY", 1200);
+        });
+
+{% block scripts %}{% endblock %}
+    </script>
+
+</body>
+</html>
