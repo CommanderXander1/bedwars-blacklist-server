@@ -1,0 +1,144 @@
+{% extends "base.html" %}
+
+{% block title %}Denick - Anti Sniper{% endblock %}
+
+{% block content %}
+        <div class="content">
+
+            <h1 class="page-title">Denick</h1>
+
+            <div class="denick-grid">
+                <section class="section">
+                    <div class="section-header"><div class="section-title">By final / bed count</div></div>
+                    <form class="denick-form" id="countForm">
+                        <div class="key-hint">
+                            From chat lines like <code>X was Nick's final #44,230</code> or <code>bed #282 destroyed by Nick</code>.
+                            Matches every stat snapshot the server has ever stored, so older counts still match.
+                        </div>
+                        <div class="form-row">
+                            <label>Finals <input type="text" inputmode="numeric" name="finals" class="form-control" placeholder="44,230"></label>
+                            <label>Beds <input type="text" inputmode="numeric" name="beds" class="form-control" placeholder="282"></label>
+                            <label>Tolerance <input type="number" name="tolerance" class="form-control" placeholder="25" min="0" max="2000"></label>
+                        </div>
+                        <button class="btn btn-blue" type="submit">Search</button>
+                    </form>
+                </section>
+
+                <section class="section">
+                    <div class="section-header"><div class="section-title">By skin hash</div></div>
+                    <form class="denick-form" id="skinForm">
+                        <div class="key-hint">
+                            The end of the skin's <code>textures.minecraft.net/texture/…</code> url (or the whole url).
+                            Lists every account and nick the server has seen wearing it.
+                        </div>
+                        <div class="form-row">
+                            <label class="filter-wide">Skin hash <input type="text" name="hash" class="form-control" required></label>
+                        </div>
+                        <button class="btn btn-blue" type="submit">Search</button>
+                    </form>
+                </section>
+            </div>
+
+            <section class="section">
+                <div class="section-header"><div class="section-title" id="resultTitle">Results</div></div>
+                <div class="table-wrapper"><table class="compact" id="resultTable">
+                    <tbody><tr><td class="empty-state">Search by counts or skin hash above.</td></tr></tbody>
+                </table></div>
+            </section>
+        </div>
+{% endblock %}
+
+{% block scripts %}
+        const resultTable = document.getElementById("resultTable");
+        const number = v => v === null || v === undefined || v === "" ? null : v.replace(/[,\s]/g, "");
+
+        function render(title, headers, rows, emptyText) {
+            document.getElementById("resultTitle").textContent = title;
+            resultTable.innerHTML = "";
+            const thead = el("thead"), headRow = el("tr");
+            headers.forEach(h => headRow.appendChild(el("th", "", h)));
+            thead.appendChild(headRow);
+            const tbody = el("tbody");
+            if (!rows.length) {
+                const td = el("td", "empty-state", emptyText);
+                td.colSpan = headers.length;
+                const tr = el("tr");
+                tr.appendChild(td);
+                tbody.appendChild(tr);
+            }
+            rows.forEach(cells => {
+                const tr = el("tr");
+                cells.forEach(c => {
+                    const td = el("td");
+                    if (c instanceof Node) td.appendChild(c); else td.textContent = c ?? "-";
+                    tr.appendChild(td);
+                });
+                tbody.appendChild(tr);
+            });
+            resultTable.append(thead, tbody);
+        }
+
+        function playerCell(name, uuid, nick, main) {
+            const wrap = el("div", "player-cell");
+            const img = el("img", "player-head");
+            img.src = getPlayerHead(nick ? "MHF_Question" : (uuid || name));
+            img.onerror = function () { this.onerror = null; this.src = defaultHead; };
+            img.alt = "";
+            const link = el("a", "player-link", name);
+            link.href = `{{ url_for('games') }}?player=${encodeURIComponent(uuid || name)}`;
+            link.title = "Games with this player";
+            wrap.append(img, link);
+            const m = mainEl(main);
+            if (m) wrap.appendChild(m);
+            if (nick) wrap.appendChild(nickBadge());
+            return wrap;
+        }
+
+        const tagCell = t => t ? tagEl(t.tag, { nick: t.nick }) : "-";
+        const fmt = v => v === null || v === undefined ? "-" : Number(v).toLocaleString();
+
+        document.getElementById("countForm").addEventListener("submit", async event => {
+            event.preventDefault();
+            const form = new FormData(event.target);
+            const body = {};
+            ["finals", "beds", "tolerance"].forEach(k => { const v = number(form.get(k)); if (v) body[k] = Number(v); });
+            if (body.finals === undefined && body.beds === undefined) return alert("Enter a final count and/or a bed count.");
+            try {
+                const data = await api("/stats/denick/counts", { json: body });
+                render(`Results: finals ${fmt(data.finals)} / beds ${fmt(data.beds)} (±${data.tolerance} / ±${data.beds_tolerance})`,
+                    ["Player", "Matched finals", "Matched beds", "Off by", "Recorded", "Star", "FKDR", "Current finals", "Tag"],
+                    data.candidates.map(c => [playerCell(c.username, c.uuid, false, c.main), fmt(c.matched_finals), fmt(c.matched_beds),
+                        c.distance, localTime(c.matched_at, true), starEl(c.stats?.star), statEl("fkdr", c.stats?.fkdr), statEl("finals", c.stats?.finals), tagCell(c.tag)]),
+                    "Nobody near those counts. Try a bigger tolerance.");
+            } catch (error) {
+                alert(error.message);
+            }
+        });
+
+        document.getElementById("skinForm").addEventListener("submit", async event => {
+            event.preventDefault();
+            const hash = new FormData(event.target).get("hash").trim();
+            try {
+                const data = await api("/stats/denick/skin", { json: { hash } });
+                render(`Results: skin ${data.hash.slice(0, 16)}…${data.owners.length ? ` (owner ${data.owners.join(", ")})` : ""}`,
+                    ["Player", "Times seen", "First seen", "Last seen", "Star", "FKDR", "Finals", "Tag"],
+                    data.seen.map(s => [playerCell(s.username, s.uuid, s.nick, s.main), s.times, localTime(s.first_seen, true), localTime(s.last_seen, true),
+                        starEl(s.stats?.star), statEl("fkdr", s.stats?.fkdr), statEl("finals", s.stats?.finals), tagCell(s.tag)]),
+                    "Nobody has been seen with this skin.");
+            } catch (error) {
+                alert(error.message);
+            }
+        });
+
+        // opened from a nick in a game (?hash=...&nick=...) or a link with ?finals= / ?beds=: fill in and search
+        const start = new URLSearchParams(location.search);
+        if (start.get("hash")) {
+            document.querySelector('#skinForm [name="hash"]').value = start.get("hash");
+            document.getElementById("skinForm").requestSubmit();
+        } else if (start.get("finals") || start.get("beds")) {
+            ["finals", "beds", "tolerance"].forEach(k => {
+                if (start.get(k)) document.querySelector(`#countForm [name="${k}"]`).value = start.get(k);
+            });
+            document.getElementById("countForm").requestSubmit();
+        }
+{% endblock %}

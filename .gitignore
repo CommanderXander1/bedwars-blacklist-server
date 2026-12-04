@@ -1,5 +1,10 @@
 .venv
 database.db
+database.db-wal
+database.db-shm
 .DS_Store
 .env
 test.py
+__pycache__/
+mod_files/
+seed.py

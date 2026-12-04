@@ -4,26 +4,40 @@
     <meta charset="UTF-8">
     <meta name="viewport" content="width=device-width, initial-scale=1.0">
     <title>{% block title %}Anti Sniper Blacklist{% endblock %}</title>
+    <link rel="preconnect" href="https://fonts.googleapis.com">
+    <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+    <link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap">
     <link rel="stylesheet" href="{{ url_for('static', filename='css/main.css') }}">
+    <script src="{{ url_for('static', filename='js/stats.js') }}"></script>
 </head>
 
 <body
     data-current-user="{{ session.get('username', '') }}"
     data-default-head="{{ url_for('static', filename='player_heads/default.png') }}"
+    data-games-url="{{ url_for('games') }}"
+    data-denick-url="{{ url_for('denick_page') }}"
 >
 
     <aside class="sidebar">
         <div class="logo">
-            ANTI SNIPER<br>
-            BLACKLIST
+            Anti Sniper
+            <small>Blacklist &amp; stats</small>
         </div>
 
         <a href="{{ url_for('home') }}" class="nav-link {{ 'active' if active_page == 'blacklist' }}">
-            BLACKLIST
+            Blacklist
         </a>
 
         <a href="{{ url_for('games') }}" class="nav-link {{ 'active' if active_page == 'games' }}">
-            GAMES
+            Games
+        </a>
+
+        <a href="{{ url_for('denick_page') }}" class="nav-link {{ 'active' if active_page == 'denick' }}">
+            Denick
+        </a>
+
+        <a href="{{ url_for('download_page') }}" class="nav-link {{ 'active' if active_page == 'download' }}">
+            Download
         </a>
     </aside>
 
@@ -46,21 +60,21 @@
                     class="btn btn-gray"
                     onclick="openModal('settingsModal')"
                 >
-                    SETTINGS
+                    Settings
                 </button>
 
                 <button
                     class="btn btn-blue"
                     onclick="openModal('whitelistModal')"
                 >
-                    WHITELIST USER
+                    Add user
                 </button>
 
                 <button
                     class="btn btn-gray"
                     onclick="window.location.href='{{ url_for('logout') }}'"
                 >
-                    LOGOUT
+                    Log out
                 </button>
 
             </div>
@@ -77,7 +91,7 @@
         <div class="modal-box">
 
             <div class="modal-header">
-                <h2>WHITELIST USER</h2>
+                <h2>Add a website user</h2>
                 <button
                     class="close-btn"
                     onclick="closeModal('whitelistModal')"
@@ -92,7 +106,7 @@
                 <form id="whitelistForm">
 
                     <div class="form-group">
-                        <label>USERNAME</label>
+                        <label>Username</label>
                         <input
                             type="text"
                             name="username"
@@ -102,7 +116,7 @@
                     </div>
 
                     <div class="form-group">
-                        <label>PASSWORD</label>
+                        <label>Password</label>
                         <input
                             type="password"
                             name="password"
@@ -116,13 +130,9 @@
                             type="button"
                             class="btn btn-gray"
                             onclick="closeModal('whitelistModal')"
-                        >
-                            CANCEL
-                        </button>
+                        >Cancel</button>
 
-                        <button type="submit" class="btn btn-blue">
-                            WHITELIST
-                        </button>
+                        <button type="submit" class="btn btn-blue">Add user</button>
                     </div>
 
                 </form>
@@ -136,7 +146,7 @@
         <div class="modal-box">
 
             <div class="modal-header">
-                <h2>SETTINGS</h2>
+                <h2>Settings</h2>
                 <button
                     class="close-btn"
                     onclick="closeModal('settingsModal')"
@@ -149,7 +159,7 @@
                 <div id="settingsMessage" class="message"></div>
 
                 <div class="form-group">
-                    <label>API KEY</label>
+                    <label>API key</label>
                     <div class="key-row">
                         <input
                             type="text"
@@ -158,7 +168,7 @@
                             readonly
                             placeholder="{{ 'Key active. Generate a new one if you lost it.' if has_api_key else 'No API key yet' }}"
                         >
-                        <button type="button" class="btn btn-gray" id="copyKeyBtn" disabled>COPY</button>
+                        <button type="button" class="btn btn-gray" id="copyKeyBtn" disabled>Copy</button>
                     </div>
                     <div class="key-hint">
                         Send it in the <code>api-key</code> header. The key is only shown once, and
@@ -166,18 +176,42 @@
                     </div>
                 </div>
 
+                <div class="key-actions">
+                    <button type="button" class="btn btn-blue btn-small" id="generateKeyBtn">Generate key</button>
+                </div>
+
+                <div class="settings-divider"></div>
+
+                <div class="form-group">
+                    <label>Your Hypixel and Urchin keys</label>
+                    <div class="key-hint">
+                        Used when you press Refresh on a player: overall stats come from Hypixel, today and this week
+                        from Urchin. Each refresh uses your own keys. Only the last 4 characters are ever shown again.
+                    </div>
+                </div>
+                <form id="statKeysForm" autocomplete="off">
+                    {% for kind, label, hint in [("hypixel", "Hypixel API key", hypixel_key_hint), ("urchin", "Urchin API key", urchin_key_hint)] %}
+                    <div class="form-group">
+                        <label for="{{ kind }}KeyField">{{ label }}</label>
+                        <div class="key-row">
+                            <input type="password" id="{{ kind }}KeyField" name="{{ kind }}_key" class="form-control"
+                                   autocomplete="new-password" spellcheck="false"
+                                   placeholder="{{ ('Saved: ' ~ hint ~ '. Type a new one to replace it') if hint else 'Not added' }}">
+                            <button type="button" class="btn btn-gray" data-remove-key="{{ kind }}" {{ '' if hint else 'hidden' }}>Remove</button>
+                        </div>
+                    </div>
+                    {% endfor %}
+                    <div class="key-actions">
+                        <button type="submit" class="btn btn-blue btn-small">Save keys</button>
+                    </div>
+                </form>
+
                 <div class="modal-footer">
                     <button
                         type="button"
                         class="btn btn-gray"
                         onclick="closeModal('settingsModal')"
-                    >
-                        CLOSE
-                    </button>
-
-                    <button type="button" class="btn btn-blue" id="generateKeyBtn">
-                        GENERATE KEY
-                    </button>
+                    >Close</button>
                 </div>
 
             </div>
@@ -187,6 +221,29 @@
     <script>
         const currentUser = document.body.dataset.currentUser || "";
         const defaultHead = document.body.dataset.defaultHead;
+
+        // DOM / API HELPERS
+
+        function el(tag, className, text) {
+            const element = document.createElement(tag);
+            if (className) element.className = className;
+            if (text !== undefined) element.textContent = text ?? "-";
+            return element;
+        }
+
+        // same-origin requests use the login session; throws with the server's message on errors
+        async function api(url, options = {}) {
+            if (options.json !== undefined) {
+                options = { ...options, method: options.method || "POST", body: JSON.stringify(options.json),
+                            headers: { "Content-Type": "application/json", ...(options.headers || {}) } };
+            }
+            const response = await fetch(url, options);
+            let data = null;
+            try { data = await response.json(); } catch { /* not json */ }
+            if (response.status === 401) { window.location.href = "{{ url_for('login') }}"; }
+            if (!response.ok) throw new Error((data && data.message) || `request failed (${response.status})`);
+            return data;
+        }
 
         // PLAYER HEAD URL
 
@@ -338,10 +395,50 @@
             }
         );
 
+        // HYPIXEL / URCHIN KEYS
+
+        const statKeysForm = document.getElementById("statKeysForm");
+        const showSavedKeys = result => {
+            ["hypixel", "urchin"].forEach(kind => {
+                const field = document.getElementById(`${kind}KeyField`);
+                field.value = "";
+                field.placeholder = result[kind] ? `Saved: ${result[kind]}. Type a new one to replace it` : "Not added";
+                statKeysForm.querySelector(`[data-remove-key="${kind}"]`).hidden = !result[kind];
+            });
+        };
+        const saveStatKeys = async (body, done) => {
+            try {
+                const result = await api("{{ url_for('save_stat_keys') }}", { json: body });
+                showSavedKeys(result);
+                showMessage("settingsMessage", done, "success");
+            } catch (error) {
+                showMessage("settingsMessage", error.message, "error");
+            }
+        };
+        statKeysForm.addEventListener("submit", event => {
+            event.preventDefault();
+            const body = {};
+            ["hypixel", "urchin"].forEach(kind => {
+                const value = document.getElementById(`${kind}KeyField`).value.trim();
+                if (value) body[`${kind}_key`] = value;
+            });
+            if (!Object.keys(body).length) {
+                showMessage("settingsMessage", "Type a key to save it.", "error");
+                return;
+            }
+            showMessage("settingsMessage", "Checking the key...", "success");
+            saveStatKeys(body, "Saved. Refresh on a player now uses your keys.");
+        });
+        statKeysForm.querySelectorAll("[data-remove-key]").forEach(button => button.addEventListener("click", () => {
+            const kind = button.dataset.removeKey;
+            if (!confirm(`Remove your ${kind === "hypixel" ? "Hypixel" : "Urchin"} key from this site?`)) return;
+            saveStatKeys({ [`${kind}_key`]: "" }, "Key removed.");
+        }));
+
         copyKeyBtn.addEventListener("click", async function () {
             await navigator.clipboard.writeText(apiKeyField.value);
-            copyKeyBtn.textContent = "COPIED";
-            setTimeout(() => copyKeyBtn.textContent = "COPY", 1200);
+            copyKeyBtn.textContent = "Copied";
+            setTimeout(() => copyKeyBtn.textContent = "Copy", 1200);
         });
 
 {% block scripts %}{% endblock %}

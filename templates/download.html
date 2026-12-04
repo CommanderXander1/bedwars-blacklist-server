@@ -1,0 +1,121 @@
+{% extends "base.html" %}
+
+{% block title %}Download - Anti Sniper{% endblock %}
+
+{% block content %}
+        <div class="content">
+
+            <h1 class="page-title">Download</h1>
+
+            <section class="section">
+                <div class="section-header">
+                    <div class="section-title">
+                        {% if current %}Anti Sniper {{ current.version }}{% else %}Anti Sniper{% endif %}
+                    </div>
+                </div>
+                <div class="section-body">
+                    {% if current %}
+                        <div class="release-meta">
+                            <span>Uploaded <span class="local-time" data-time="{{ current.uploaded_at }}"></span>
+                                by {{ current.uploaded_by or '?' }}</span>
+                            <span>{{ '%.1f'|format(current.size / 1048576) }} MB</span>
+                            <span>Forge 1.8.9</span>
+                        </div>
+                        {% if current.notes %}<div class="release-notes">{{ current.notes }}</div>{% endif %}
+                        <a class="btn btn-blue" href="{{ url_for('mod_download') }}">Download {{ current.filename }}</a>
+                        <div class="key-hint">
+                            Put it in <code>.minecraft/mods</code> and remove the older antisniper jar.
+                            SHA-256: <code class="hash">{{ current.sha256 }}</code>
+                        </div>
+                    {% else %}
+                        <div class="empty-state">No version has been uploaded yet.</div>
+                    {% endif %}
+                </div>
+            </section>
+
+            {% if is_admin %}
+            <section class="section">
+                <div class="section-header"><div class="section-title">Upload a version</div></div>
+                <div class="section-body">
+                    <div id="uploadMessage" class="message"></div>
+                    <form id="uploadForm" class="upload-form">
+                        <div class="form-row">
+                            <label>Version <input type="text" name="version" class="form-control" required
+                                                  pattern="[0-9A-Za-z][0-9A-Za-z.+_\-]{0,31}" placeholder="1.4.0"></label>
+                            <label class="filter-wide">Mod file <input type="file" name="file" class="form-control" accept=".jar" required></label>
+                        </div>
+                        <div class="form-group">
+                            <label>What changed (optional)</label>
+                            <textarea name="notes" class="form-control" maxlength="2000"></textarea>
+                        </div>
+                        <label class="filter-check"><input type="checkbox" name="current" value="1" checked> Make this the current version</label>
+                        <div><button class="btn btn-blue" type="submit">Upload</button></div>
+                    </form>
+                </div>
+            </section>
+
+            <section class="section">
+                <div class="section-header"><div class="section-title">All versions</div></div>
+                <div class="table-wrapper">
+                    <table class="compact">
+                        <thead><tr><th>Version</th><th>Uploaded</th><th>By</th><th class="num">Size</th><th>Notes</th><th></th></tr></thead>
+                        <tbody>
+                        {% for r in releases %}
+                            <tr>
+                                <td>{{ r.version }}{% if r.current %} <span class="mini-badge">CURRENT</span>{% endif %}</td>
+                                <td class="local-time" data-time="{{ r.uploaded_at }}"></td>
+                                <td>{{ r.uploaded_by or '-' }}</td>
+                                <td class="num">{{ '%.1f'|format(r.size / 1048576) }} MB</td>
+                                <td class="notes-cell">{{ r.notes or '' }}</td>
+                                <td class="row-actions">
+                                    {% if not r.current %}
+                                        <button class="btn btn-gray btn-small" data-action="set-current" data-version="{{ r.version }}">Make current</button>
+                                        <button class="btn btn-red btn-small" data-action="delete" data-version="{{ r.version }}">Delete</button>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% else %}
+                            <tr><td colspan="6" class="empty-state">Nothing uploaded yet.</td></tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+            {% endif %}
+        </div>
+{% endblock %}
+
+{% block scripts %}
+        document.querySelectorAll(".local-time").forEach(td => { td.textContent = localTime(td.dataset.time, true); });
+
+        const uploadForm = document.getElementById("uploadForm");
+        if (uploadForm) {
+            uploadForm.addEventListener("submit", async event => {
+                event.preventDefault();
+                const button = uploadForm.querySelector("button[type=submit]");
+                button.disabled = true;
+                showMessage("uploadMessage", "Uploading...", "success");
+                try {
+                    const form = new FormData(uploadForm);
+                    if (!uploadForm.elements.current.checked) form.delete("current");
+                    const data = await api("{{ url_for('mod_upload') }}", { method: "POST", body: form });
+                    showMessage("uploadMessage", data.message, "success");
+                    window.location.reload();
+                } catch (error) {
+                    showMessage("uploadMessage", error.message, "error");
+                    button.disabled = false;
+                }
+            });
+        }
+
+        document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", async () => {
+            const version = button.dataset.version, del = button.dataset.action === "delete";
+            if (del && !confirm(`Delete version ${version} and its file?`)) return;
+            try {
+                await api(del ? "{{ url_for('mod_delete') }}" : "{{ url_for('mod_set_current') }}", { json: { version } });
+                window.location.reload();
+            } catch (error) {
+                alert(error.message);
+            }
+        }));
+{% endblock %}

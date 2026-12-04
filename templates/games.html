@@ -5,218 +5,882 @@
 {% block content %}
         <div class="content">
 
-            <h1 class="page-title">GAMES</h1>
+            <h1 class="page-title">Games</h1>
 
-            <div class="stats">
-                <div class="stat-card">
-                    <div class="stat-label">TOTAL GAMES</div>
-                    <div class="stat-value">{{ games|length }}</div>
+            <!-- WHOSE NUMBERS + TIME FRAME (like the time frame buttons at the top of the mod's Games tab) -->
+
+            <div class="toolbar">
+                <div class="seg" id="frames">
+                    <button type="button" data-frame="today">Today</button>
+                    <button type="button" data-frame="week">This week</button>
+                    <button type="button" data-frame="month">This month</button>
+                    <button type="button" data-frame="all">All time</button>
+                    <button type="button" data-frame="custom">Custom</button>
+                </div>
+                <div class="section-actions">
+                    <label class="filter-date" id="customRange" hidden>
+                        <input type="date" id="customSince" class="form-control"> to
+                        <input type="date" id="customUntil" class="form-control">
+                    </label>
                 </div>
             </div>
 
-            <section class="section">
-
-                <div class="section-header">
-                    <div class="section-title">RECENT GAMES</div>
+            <form class="filters" id="filters" autocomplete="off">
+                <div class="filters-grid">
+                    <label class="filter-field"><span class="filter-label">Whose games</span>
+                        <select name="submitter" class="form-control" aria-label="Whose games"><option value="">Everyone</option></select>
+                    </label>
+                    <label class="filter-field"><span class="filter-label">Mode</span>
+                        <select name="mode" class="form-control" aria-label="Mode"><option value="">All modes</option></select>
+                    </label>
+                    <label class="filter-field"><span class="filter-label">Map</span>
+                        <select name="map" class="form-control" aria-label="Map"><option value="">All maps</option></select>
+                    </label>
+                    <label class="filter-field"><span class="filter-label">Result</span>
+                        <select name="result" class="form-control" aria-label="Result">
+                            <option value="">Any result</option>
+                            <option value="WIN">Won</option>
+                            <option value="LOSS">Lost</option>
+                            <option value="UNKNOWN">Left early</option>
+                        </select>
+                    </label>
+                    <label class="filter-field" title="In your timezone"><span class="filter-label">Day</span>
+                        <select name="weekday" class="form-control" aria-label="Day of the week">
+                            <option value="">Any day</option>
+                            <option>Monday</option><option>Tuesday</option><option>Wednesday</option><option>Thursday</option>
+                            <option>Friday</option><option>Saturday</option><option>Sunday</option>
+                        </select>
+                    </label>
+                    <label class="filter-field" title="In your timezone"><span class="filter-label">Time of day</span>
+                        <select name="time_of_day" class="form-control" aria-label="Time of day">
+                            <option value="">Any time</option>
+                            <option>12am-3am</option><option>3am-6am</option><option>6am-9am</option><option>9am-12pm</option>
+                            <option>12pm-3pm</option><option>3pm-6pm</option><option>6pm-9pm</option><option>9pm-12am</option>
+                        </select>
+                    </label>
                 </div>
-
-                <div class="search-container">
-                    <input
-                        type="text"
-                        id="searchInput"
-                        class="search-input"
-                        placeholder="Search by mode, map, server or submitter..."
-                        autocomplete="off"
-                        aria-label="Search games"
-                    >
+                <div class="filters-bottom">
+                    <label class="filter-field filter-search-field" title="Matches maps, modes, servers, users and players"><span class="filter-label">Search</span>
+                        <input type="search" name="q" class="form-control filter-search" placeholder="Map, mode, server, player..." aria-label="Search">
+                    </label>
+                    <label class="filter-field filter-player-field" title="Show one player's games and stats"><span class="filter-label">Player</span>
+                        <input type="search" name="player" class="form-control filter-player" placeholder="Name or uuid" aria-label="Player">
+                    </label>
+                    <div class="filter-toggles">
+                        <label class="switch"><input type="checkbox" name="flagged" value="1"><span>Blacklisted player in game</span></label>
+                        <label class="switch"><input type="checkbox" name="include_duplicates" value="1"><span>Include duplicates</span></label>
+                    </div>
+                    <div class="filters-end">
+                        <span class="filters-count" id="filterCount"></span>
+                        <button type="button" class="link-btn" id="resetFilters">Reset</button>
+                    </div>
                 </div>
+            </form>
 
+            <!-- PLAYER (when one is picked) -->
+
+            <div id="playerCard" hidden></div>
+
+            <!-- SUMMARY -->
+
+            <div class="toolbar">
+                <div class="section-title" id="subjectTitle">Everyone's games</div>
+                <div class="hint" id="subjectRange"></div>
+            </div>
+            <div class="summary-grid" id="summary"></div>
+            <div class="summary-note" id="summaryNote"></div>
+
+            <!-- VIEWS -->
+
+            <div class="tabs" id="tabs">
+                <button type="button" data-tab="recent">Recent games</button>
+                <button type="button" data-tab="breakdown">Maps &amp; modes</button>
+                <button type="button" data-tab="trend">Trends</button>
+                <button type="button" data-tab="players">Players</button>
+                <button type="button" data-tab="averages">Averages</button>
+            </div>
+
+            <section class="section" data-view="recent">
                 <div class="table-wrapper">
-                    <table>
+                    <table class="sortable">
                         <thead>
                             <tr>
-                                <th>TIME (UTC)</th>
-                                <th>MODE</th>
-                                <th>MAP</th>
-                                <th>PLAYERS</th>
-                                <th>WINNER</th>
-                                <th>SUBMITTED BY</th>
+                                <th data-sort="time">Time</th>
+                                <th data-sort="mode">Mode</th>
+                                <th data-sort="map">Map</th>
+                                <th data-sort="result">Result</th>
+                                <th data-sort="finals" class="num" id="finalsHeader">FK</th>
+                                <th data-sort="players" class="num">Players</th>
+                                <th data-sort="flagged" class="num">Blacklisted</th>
+                                <th data-sort="tagged" class="num" title="Players besides the submitter with any tag: this blacklist or the lists the mod checks">Tagged</th>
+                                <th data-sort="duration" class="num">Length</th>
+                                <th data-sort="submitter">User</th>
                             </tr>
                         </thead>
-
-                        <tbody id="gameTable">
-
-                            {% for game in games %}
-                                <tr
-                                    class="player-row game-row"
-                                    data-id="{{ game.id }}"
-                                    data-search="{{ (game.mode ~ ' ' ~ game.map ~ ' ' ~ game.server ~ ' ' ~ game.submitted_by ~ ' ' ~ game.winner)|lower }}"
-                                >
-                                    <td>{{ game.timestamp }}</td>
-                                    <td><span class="tag">{{ game.mode or '?' }}</span></td>
-                                    <td>{{ game.map or '?' }}</td>
-                                    <td>{{ game.player_count }}</td>
-                                    <td>{{ game.winner or '-' }}</td>
-                                    <td>{{ game.submitted_by or '-' }}</td>
-                                </tr>
-                            {% else %}
-                                <tr class="empty-row">
-                                    <td colspan="6" class="empty-state">
-                                        No games submitted yet.
-                                    </td>
-                                </tr>
-                            {% endfor %}
-
-                        </tbody>
+                        <tbody id="gameTable"></tbody>
                     </table>
                 </div>
+                <div class="pager">
+                    <span id="gameCount"></span>
+                    <button class="btn btn-gray" id="prevPage" type="button">Previous</button>
+                    <span id="pageInfo"></span>
+                    <button class="btn btn-gray" id="nextPage" type="button">Next</button>
+                </div>
+            </section>
 
+            <section class="section" data-view="breakdown" hidden>
+                <div class="section-header">
+                    <div class="section-actions">
+                        <span class="hint">By</span>
+                        <div class="seg" id="groups">
+                            <button type="button" data-group="map">Map</button>
+                            <button type="button" data-group="mode">Mode</button>
+                            <button type="button" data-group="time">Time of day</button>
+                            <button type="button" data-group="day">Day of week</button>
+                            <button type="button" data-group="lobby">Lobby</button>
+                            <button type="button" data-group="user">User</button>
+                        </div>
+                    </div>
+                    <div class="seg" id="columnSets">
+                        <button type="button" data-cols="totals">Totals</button>
+                        <button type="button" data-cols="ratios">Ratios</button>
+                        <button type="button" data-cols="pergame">Per game</button>
+                        <button type="button" data-cols="lobbies">Lobbies</button>
+                    </div>
+                </div>
+                <div class="table-wrapper"><table class="compact sortable" id="breakdownTable"></table></div>
+                <div class="pager hint" id="breakdownNote"></div>
+            </section>
+
+            <section class="section" data-view="trend" hidden>
+                <div class="section-header">
+                    <div class="seg" id="metrics">
+                        <button type="button" data-metric="win_rate">Win %</button>
+                        <button type="button" data-metric="fkdr">FKDR</button>
+                        <button type="button" data-metric="wlr">WLR</button>
+                        <button type="button" data-metric="finals_pg">Finals/g</button>
+                        <button type="button" data-metric="beds_pg">Beds/g</button>
+                        <button type="button" data-metric="kills_pg">Kills/g</button>
+                        <button type="button" data-metric="bed_lost_rate">Bed lost %</button>
+                        <button type="button" data-metric="clutch_rate">Clutch %</button>
+                        <button type="button" data-metric="avg_seconds">Avg game</button>
+                    </div>
+                    <div class="section-actions">
+                        <span class="hint">Each dot =</span>
+                        <div class="seg" id="buckets">
+                            <button type="button" data-bucket="game">Game</button>
+                            <button type="button" data-bucket="day">Day</button>
+                            <button type="button" data-bucket="week">Week</button>
+                            <button type="button" data-bucket="month">Month</button>
+                        </div>
+                    </div>
+                </div>
+                <div class="chart-body">
+                    <div id="trendChart"></div>
+                    <div class="chart-caption" id="trendCaption"></div>
+                </div>
+                <div class="chart-body" id="activityWrap">
+                    <div class="section-title" id="activityTitle">Games played</div>
+                    <div id="activityChart"></div>
+                </div>
+            </section>
+
+            <section class="section" data-view="averages" hidden>
+                <div class="section-header"><div class="section-title">The games</div>
+                    <span class="hint">Whole lobbies: everyone in the games matching the filters</span></div>
+                <div class="section-body">
+                    <div class="summary-grid" id="avgGames"></div>
+                    <div class="top-lists" id="avgTop"></div>
+                </div>
+                <div class="section-header"><div class="section-title" id="avgCombinedTitle">Ratios and averages</div>
+                    <span class="hint" id="avgCombinedNote"></span></div>
+                <div class="section-body"><div class="summary-grid" id="avgCombined"></div></div>
+            </section>
+
+            <section class="section" data-view="players" hidden>
+                <div class="section-header"><div class="section-title">Blacklisted players met</div></div>
+                <div class="table-wrapper"><table class="compact" id="flaggedTable"></table></div>
+                <div class="section-header"><div class="section-title">Players met most often</div></div>
+                <div class="table-wrapper"><table class="compact" id="topPlayersTable"></table></div>
             </section>
         </div>
 {% endblock %}
 
 {% block modals %}
-    <!-- GAME DETAILS MODAL -->
-
-    <div class="modal" id="gameModal">
-        <div class="modal-box game-modal-box">
-
-            <div class="modal-header">
-                <h2>GAME</h2>
-                <button
-                    class="close-btn"
-                    onclick="closeModal('gameModal')"
-                    aria-label="Close"
-                >&times;</button>
-            </div>
-
-            <div class="modal-body" id="gameContent"></div>
-
-        </div>
-    </div>
+    {% include "_player_modals.html" %}
 {% endblock %}
 
 {% block scripts %}
-        // GAME SEARCH
+        const filtersForm = document.getElementById("filters");
+        const PAGE_SIZE = 50;
+        const state = { frame: "all", since: "", until: "", tab: "recent", sort: "time", order: "desc", page: 1,
+                        group: "map", cols: "totals", metric: "fkdr", bucket: "day" };
+        const DEFAULTS = { ...state };
 
-        const gameRows = Array.from(document.querySelectorAll(".game-row"));
+        // ---------------------------------------------------------------- state <-> url
 
-        document.getElementById("searchInput").addEventListener("input", function () {
-            const query = this.value.toLowerCase().trim();
-            gameRows.forEach(row => {
-                row.hidden = !row.dataset.search.includes(query);
-            });
-        });
-
-        // GAME DETAILS
-
-        function el(tag, className, text) {
-            const element = document.createElement(tag);
-            if (className) element.className = className;
-            if (text !== undefined) element.textContent = text ?? "-";
-            return element;
+        function setActive(container, attr, value) {
+            container.querySelectorAll(`[data-${attr}]`).forEach(b => b.classList.toggle("active", b.dataset[attr] === value));
         }
 
-        function detail(label, value) {
-            const card = el("div", "profile-detail");
-            const content = el("div", "detail-content");
-            content.append(
-                el("div", "detail-label", label),
-                el("div", "detail-value", value === null || value === undefined || value === "" ? "N/A" : String(value))
-            );
-            card.appendChild(content);
+        // the time frame as utc instants, from the viewer's local days (like the mod)
+        function frameRange() {
+            const now = new Date();
+            if (state.frame === "today") return { since: localMidnight(now).toISOString() };
+            if (state.frame === "week") {
+                const d = localMidnight(now);
+                d.setDate(d.getDate() - (d.getDay() + 6) % 7);  // monday
+                return { since: d.toISOString() };
+            }
+            if (state.frame === "month") {
+                const d = localMidnight(now);
+                d.setDate(1);
+                return { since: d.toISOString() };
+            }
+            if (state.frame === "custom") {
+                const out = {};
+                if (state.since) out.since = localMidnight(`${state.since}T00:00`).toISOString();
+                if (state.until) {
+                    const d = localMidnight(`${state.until}T00:00`);
+                    d.setDate(d.getDate() + 1);
+                    out.until = d.toISOString();
+                }
+                return out;
+            }
+            return {};
+        }
+
+        function filterValues() {
+            const out = {};
+            new FormData(filtersForm).forEach((v, k) => { if (v) out[k] = v; });
+            return out;
+        }
+
+        // the body for every api call: filters + time frame + timezone
+        function requestBody(extra = {}) {
+            const body = { ...filterValues(), ...frameRange(), tz: TZ, ...extra };
+            ["flagged", "include_duplicates"].forEach(k => { if (body[k]) body[k] = true; });
+            return body;
+        }
+
+        function saveToUrl() {
+            const params = new URLSearchParams(filterValues());
+            Object.entries(state).forEach(([k, v]) => { if (v !== DEFAULTS[k] && v !== "") params.set(k, v); });
+            history.replaceState(null, "", params.toString() ? `?${params}` : location.pathname);
+        }
+
+        function loadFromUrl() {
+            const params = new URLSearchParams(location.search);
+            for (const input of filtersForm.elements) {
+                if (!input.name) continue;
+                if (input.type === "checkbox") input.checked = params.get(input.name) === "1";
+                else if (!params.has(input.name)) continue;
+                // dropdowns filled from the server (mode, map, user) get their value in loadFilterOptions
+                else if (input.tagName !== "SELECT") input.value = params.get(input.name);
+                else if ([...input.options].some(o => o.value === params.get(input.name))) input.value = params.get(input.name);
+            }
+            Object.keys(state).forEach(k => {
+                if (params.has(k)) state[k] = typeof DEFAULTS[k] === "number" ? (parseInt(params.get(k), 10) || 1) : params.get(k);
+            });
+            document.getElementById("customSince").value = state.since;
+            document.getElementById("customUntil").value = state.until;
+        }
+
+        function syncControls() {
+            setActive(document.getElementById("frames"), "frame", state.frame);
+            setActive(document.getElementById("tabs"), "tab", state.tab);
+            setActive(document.getElementById("groups"), "group", state.group);
+            setActive(document.getElementById("columnSets"), "cols", state.cols);
+            setActive(document.getElementById("metrics"), "metric", state.metric);
+            setActive(document.getElementById("buckets"), "bucket", state.bucket);
+            document.getElementById("customRange").hidden = state.frame !== "custom";
+            document.querySelectorAll("[data-view]").forEach(s => s.hidden = s.dataset.view !== state.tab);
+        }
+
+        async function loadFilterOptions() {
+            const data = await api("/games/filters", { json: {} });
+            const params = new URLSearchParams(location.search);
+            const fill = (name, values) => {
+                const select = filtersForm.elements[name];
+                values.forEach(v => select.appendChild(new Option(v, v)));
+                const wanted = params.get(name);
+                if (wanted) {
+                    if (!values.includes(wanted)) select.appendChild(new Option(wanted, wanted));
+                    select.value = wanted;
+                }
+            };
+            fill("submitter", data.submitters);
+            fill("mode", data.modes);
+            fill("map", data.maps);
+            playerNames = data.players || [];
+            syncSearchableSelects();
+        }
+
+        // every dropdown can be typed in to search it; the player box suggests names seen in games
+        let playerNames = [];
+        ["submitter", "mode", "map", "result", "weekday", "time_of_day"].forEach(name => searchableSelect(filtersForm.elements[name]));
+        {
+            const box = filtersForm.elements.player;
+            comboList(box, () => playerNames.map(n => ({ value: n, text: n })), it => {
+                box.value = it.value;
+                box.dispatchEvent(new Event("input", { bubbles: true }));
+            });
+        }
+
+        // ---------------------------------------------------------------- player card
+
+        async function loadPlayerCard() {
+            const card = document.getElementById("playerCard");
+            const player = filtersForm.elements.player.value.trim();
+            if (!player) {
+                card.hidden = true;
+                card.innerHTML = "";
+                return;
+            }
+            renderPlayerCard(await api("/stats/query", { json: { user: player } }));
+        }
+
+        function renderPlayerCard(info) {
+            const card = document.getElementById("playerCard");
+            card.innerHTML = "";
+            card.className = "player-card";
+            card.hidden = false;
+
+            const img = el("img", "player-card-head");
+            img.src = `https://api.mcheads.org/head/${encodeURIComponent(info.uuid || info.username)}/72`;
+            img.onerror = function () { this.onerror = null; this.src = defaultHead; };
+            img.alt = "";
+
+            const body = el("div");
+            const name = el("div", "player-card-name");
+            const s = info.stats;
+            if (s && s.star !== null) name.appendChild(starEl(s.star));
+            const rank = rankEl(s && s.rank);
+            if (rank) name.appendChild(rank);
+            name.appendChild(el("span", "", info.username));
+            const main = mainEl(info.main);
+            if (main) {
+                openPlayerOn(main.querySelector("a"), info.main.name, info.main.uuid, false);
+                name.appendChild(main);
+            }
+            if (info.tag) {
+                name.appendChild(tagEl(info.tag.tag, { nick: info.tag.nick,
+                    title: `${info.tag.notes || "no notes"} (added by ${whoText(info.tag.added_by, info.tag.added_by_name)})` }));
+            }
+            const meta = el("span", "player-card-meta");
+            const bits = [];
+            if (info.game_totals.games) bits.push(`seen in ${info.game_totals.games} games`);
+            meta.textContent = bits.join(" · ");
+            name.appendChild(meta);
+            body.appendChild(name);
+
+            if (s || info.daily || info.weekly) {
+                const wrap = el("div", "table-wrapper");
+                wrap.appendChild(periodTable(info));
+                body.append(wrap, statsNote(info, renderPlayerCard));
+                if (s && s.first_login) {
+                    const joined = el("div", "versus-line", "First login: ");
+                    joined.appendChild(ageEl(s.first_login));
+                    body.appendChild(joined);
+                }
+            } else {
+                body.append(el("div", "versus-line", "No Hypixel stats stored for this player yet."), statsNote(info, renderPlayerCard));
+            }
+            info.versus.forEach(v => {
+                const line = el("div", "versus-line");
+                const parts = [`${v.user}: ${v.games} game${v.games === 1 ? "" : "s"} together`];
+                if (v.opponent) parts.push(`vs them ${v.wins_against || 0}W ${v.losses_against || 0}L`);
+                if (v.teammate) parts.push(`as teammates ${v.wins_with || 0}W ${v.losses_with || 0}L`);
+                line.textContent = parts.join(" · ");
+                body.appendChild(line);
+            });
+            if (info.skins.length) {
+                const skins = el("div", "versus-line", "Skins: ");
+                info.skins.slice(0, 4).forEach((k, i) => {
+                    const a = el("a", "player-link", `${k.hash.slice(0, 10)}…`);
+                    a.href = `{{ url_for('denick_page') }}?hash=${k.hash}`;
+                    a.title = `seen ${k.times}x, last ${localTime(k.last_seen)}`;
+                    if (i) skins.append(", ");
+                    skins.appendChild(a);
+                });
+                body.appendChild(skins);
+            }
+            card.append(img, body);
+        }
+
+        // ---------------------------------------------------------------- summary
+
+        function tile(label, value, sub, title) {
+            const card = el("div", "stat-card");
+            // the sub line can be cut short in a narrow tile, so the hover has it in full
+            card.title = [title, sub ? `${label}: ${sub}` : ""].filter(Boolean).join(" · ");
+            const v = el("div", "stat-value");
+            if (value instanceof Node) v.appendChild(value); else v.textContent = value ?? "-";
+            card.append(el("div", "stat-label", label), v);
+            if (sub) card.appendChild(el("div", "stat-sub", sub));
             return card;
         }
 
-        function renderGame(game) {
-            const content = document.getElementById("gameContent");
-            content.innerHTML = "";
+        // a strip of tiles: one row when they fit, else two even rows (no lone tile on a line of its own)
+        function layoutTiles(grid) {
+            const tiles = grid.children.length;
+            if (!tiles) return;
+            const width = grid.clientWidth || grid.parentNode.clientWidth || 1200;
+            let cols = width / tiles >= 135 ? tiles : width / Math.ceil(tiles / 2) >= 125 ? Math.ceil(tiles / 2)
+                : Math.max(2, Math.floor(width / 150));
+            cols = Math.min(cols, tiles);
+            grid.style.gridTemplateColumns = `repeat(${cols}, minmax(0, 1fr))`;
+            [...grid.children].forEach(t => t.style.gridColumn = "");
+            const left = tiles % cols;
+            if (left) grid.lastElementChild.style.gridColumn = `span ${cols - left + 1}`;  // fill the last row
+        }
+        let tileTimer;
+        window.addEventListener("resize", () => {
+            clearTimeout(tileTimer);
+            tileTimer = setTimeout(() => document.querySelectorAll(".summary-grid").forEach(layoutTiles), 120);
+        });
 
-            const details = el("div", "profile-details");
-            details.append(
-                detail("MODE", game.mode),
-                detail("MAP", game.map),
-                detail("SERVER", game.server),
-                detail("WINNER", game.winner),
-                detail("STARTED (UTC)", game.started_at),
-                detail("ENDED (UTC)", game.ended_at),
-                detail("SUBMITTED BY", game.submitted_by),
-                detail("GAME ID", game.id)
-            );
-            content.appendChild(details);
-
-            const wrapper = el("div", "table-wrapper game-players");
-            const table = el("table");
-            const head = el("thead");
-            const headRow = el("tr");
-            ["PLAYER", "TEAM", "FINALS", "KILLS", "BEDS", "DEATHS", "FD", "TAG"].forEach(h => headRow.appendChild(el("th", "", h)));
-            head.appendChild(headRow);
-
-            const body = el("tbody");
-            if (game.players.length === 0) {
-                const row = el("tr");
-                const cell = el("td", "empty-state", "No players in this game.");
-                cell.colSpan = 8;
-                row.appendChild(cell);
-                body.appendChild(row);
-            }
-
-            game.players.forEach(p => {
-                const row = el("tr");
-
-                const playerCell = el("td");
-                const wrap = el("div", "player-cell");
-                const img = el("img", "player-head");
-                img.src = getPlayerHead(p.uuid || p.username);
-                img.onerror = function () { this.onerror = null; this.src = defaultHead; };
-                img.alt = "";
-                wrap.append(img, el("span", "player-name", p.username));
-                playerCell.appendChild(wrap);
-
-                const tagCell = el("td");
-                if (p.tag) {
-                    const badge = el("span", "tag", p.tag);
-                    if (p.notes) badge.title = p.notes;
-                    tagCell.appendChild(badge);
-                } else {
-                    tagCell.textContent = "-";
-                }
-
-                row.append(
-                    playerCell,
-                    el("td", "", p.team),
-                    el("td", "", p.finals),
-                    el("td", "", p.kills),
-                    el("td", "", p.beds),
-                    el("td", "", p.deaths),
-                    el("td", "", p.fd === null || p.fd === undefined ? "-" : (p.fd ? "yes" : "no")),
-                    tagCell
-                );
-                body.appendChild(row);
-            });
-
-            table.append(head, body);
-            wrapper.appendChild(table);
-            content.appendChild(wrapper);
-
-            const footer = el("div", "modal-footer");
-            const close = el("button", "btn btn-gray", "CLOSE");
-            close.onclick = () => closeModal("gameModal");
-            footer.appendChild(close);
-            content.appendChild(footer);
+        function subjectText(subject, games) {
+            if (subject.startsWith("player:")) return `${subject.slice(7)} in ${games} game${games === 1 ? "" : "s"}`;
+            if (subject.startsWith("user:")) return `${subject.slice(5)}'s games`;
+            return "Everyone's games";
         }
 
-        gameRows.forEach(row => {
-            row.addEventListener("click", async function () {
-                try {
-                    const response = await fetch(`/games/query/${encodeURIComponent(this.dataset.id)}`);
-                    const game = await response.json();
-                    if (!response.ok) throw new Error(game.message || "Failed to load game.");
-                    renderGame(game);
-                    openModal("gameModal");
-                } catch (error) {
-                    console.error("Could not load game:", error);
+        const isEveryone = () => { const f = filterValues(); return !f.submitter && !f.player; };
+        const pctOf = (part, whole) => whole ? `${Math.round(100 * part / whole)}%` : "-";
+
+        // stats about the games themselves, for everyone's games (no one person's FKDR etc.)
+        function overviewTiles(o) {
+            const map = o.maps[0], mode = o.modes[0], time = o.times[0], day = o.days_of_week[0];
+            return [
+                tile("Games", n(o.games), o.games ? `${o.users} user${o.users === 1 ? "" : "s"} · ${dec(o.games_per_day, 1)} a day` : ""),
+                tile("Avg game", durationText(o.avg_seconds), `${durationText(o.played_seconds)} played in total`,
+                     "Only counts games played to the end"),
+                tile("Most played map", map ? map.key : "-", map ? `${map.games} games (${pctOf(map.games, o.games)})` : ""),
+                tile("Most played mode", mode ? mode.key : "-", mode ? `${mode.games} games (${pctOf(mode.games, o.games)})` : ""),
+                tile("Busiest time", time ? time.key : "-", day ? `busiest day ${day.key}` : ""),
+                tile("Players per game", dec(o.players_pg, 1), `${dec(o.nicks_pg, 1)} nicks per game`),
+                tile("Tagged per game", dec(o.tagged_pg, 1),
+                     `${dec(o.blacklisted_pg, 1)} on this blacklist · in ${pctOf(o.games_with_blacklisted, o.games)} of games`,
+                     "Players besides the submitter with any tag: this blacklist, or the lists the mod checks (Urchin etc.)"),
+                tile("Lobby FKDR", statEl("fkdr", o.lobby_fkdr), `avg star ${o.lobby_star ?? "-"}`,
+                     "Average FKDR of everyone in the lobby besides the submitter (each capped at 20)"),
+            ];
+        }
+
+        async function loadSummary() {
+            if (isEveryone()) {
+                const o = await api("/games/overview", { json: requestBody() });
+                document.getElementById("subjectTitle").textContent = "Everyone's games";
+                document.getElementById("subjectRange").textContent = o.first
+                    ? `${localTime(o.first, true)} – ${localTime(o.last, true)}` : "";
+                const grid = document.getElementById("summary");
+                grid.innerHTML = "";
+                grid.append(...overviewTiles(o));
+                layoutTiles(grid);
+                document.getElementById("summaryNote").textContent =
+                    "About the games and lobbies. Users' own win rates and ratios are under Averages and Maps & modes.";
+                return;
+            }
+            const data = await api("/games/summary", { json: requestBody() });
+            const s = data.summary;
+            const isPlayer = data.subject.startsWith("player:");
+            document.getElementById("subjectTitle").textContent = subjectText(data.subject, s.games);
+            document.getElementById("subjectRange").textContent = data.first
+                ? `${localTime(data.first, true)} – ${localTime(data.last, true)}` : "";
+
+            const grid = document.getElementById("summary");
+            grid.innerHTML = "";
+            grid.append(...summaryTiles(s, isPlayer));
+            layoutTiles(grid);
+            document.getElementById("summaryNote").textContent = isPlayer
+                ? "Their numbers in every game they were seen in, from anyone's submissions."
+                : "Each user's own numbers in the games they submitted. Leaving early counts as a loss, like in the mod.";
+        }
+
+        // win rate, ratios and per-game numbers of whoever the summary is about
+        function summaryTiles(s, isPlayer, more = false) {
+            const wl = `${n(s.wins)}W / ${n(s.losses)}L` + (s.left_early ? ` (${s.left_early} left early)` : "")
+                     + (s.unknown ? ` · ${s.unknown} unknown` : "");
+            return [
+                tile("Games", n(s.games), wl),
+                tile("Win rate", pctText(s.win_rate), `WLR ${dec(s.wlr)}`),
+                tile("FKDR", statEl("fkdr", s.games ? s.fkdr : null), `${n(s.final_kills)} finals / ${n(s.final_deaths)} deaths`),
+                tile("KDR", statEl("kdr", s.games ? s.kdr : null), `${n(s.kills)} kills / ${n(s.deaths)} deaths`),
+                tile("Beds broken", n(s.beds_broken), `${dec(s.beds_pg)}/game · BBLR ${dec(s.bblr)}`),
+                tile("Bed lost", pctText(s.bed_lost_rate), `Clutch ${pctText(s.clutch_rate)}`,
+                     "Clutch: games won after the bed was broken, out of the games the bed was broken in"),
+                tile("Avg game", durationText(s.avg_seconds), `${durationText(s.played_seconds)} played`,
+                     "Only counts games played to the end"),
+                tile("Lobby FKDR", statEl("fkdr", s.opp_fkdr),
+                     `avg star ${s.opp_star === null ? "-" : Math.round(s.opp_star)}`,
+                     `Average FKDR of everyone outside ${isPlayer ? "their" : "your"} team (each capped at 20)`),
+                tile("Tagged lobbies", pctText(s.tagged_rate),
+                     `${pctText(s.wr_tagged)} won with · ${pctText(s.wr_clean)} without`,
+                     "Games with a tagged player (any list) outside the team"),
+                ...(more ? [
+                    tile("Finals per game", dec(s.finals_pg), `${dec(s.final_deaths_pg)} final deaths · ${dec(s.beds_pg)} beds`),
+                    tile("Kills per game", dec(s.kills_pg), `${dec(s.deaths_pg)} deaths`),
+                    tile("Nicks per game", dec(s.nicks_pg, 1), `${dec(s.seen_pg, 1)} seen before`,
+                         "Players outside the team: nicks, and people met in an earlier game"),
+                ] : []),
+            ];
+        }
+
+        // ---------------------------------------------------------------- averages
+
+        function topList(title, items, total, onPick) {
+            const box = el("div", "top-list");
+            box.appendChild(el("div", "top-list-title", title));
+            const table = el("table", "compact");
+            const body = el("tbody");
+            if (!items.length) emptyRow(body, 3, "No games.");
+            items.forEach(item => {
+                const name = cell(item.key);
+                name.title = item.key;
+                const tr = row([name, cell(n(item.games), "num"), cell(pctOf(item.games, total), "num")]);
+                if (onPick) {
+                    tr.classList.add("clickable");
+                    tr.title = "Show only these games";
+                    tr.onclick = () => onPick(item.key);
                 }
+                body.appendChild(tr);
             });
+            table.appendChild(body);
+            box.appendChild(table);
+            return box;
+        }
+
+        async function loadAverages() {
+            const [o, data] = await Promise.all([
+                api("/games/overview", { json: requestBody() }),
+                api("/games/summary", { json: requestBody() }),
+            ]);
+            const games = document.getElementById("avgGames");
+            games.innerHTML = "";
+            games.append(...overviewTiles(o));
+            layoutTiles(games);
+
+            const pick = name => value => {
+                filtersForm.elements[name].value = value;
+                state.page = 1;
+                refresh();
+            };
+            const top = document.getElementById("avgTop");
+            top.innerHTML = "";
+            top.append(
+                topList("Maps", o.maps, o.games, pick("map")),
+                topList("Modes", o.modes, o.games, pick("mode")),
+                topList("Times of day", o.times, o.games, pick("time_of_day")),
+                topList("Days of week", o.days_of_week, o.games, pick("weekday")),
+            );
+
+            const isPlayer = data.subject.startsWith("player:");
+            document.getElementById("avgCombinedTitle").textContent = isEveryone()
+                ? "Users' own stats, combined" : `${subjectText(data.subject, data.summary.games)}: ratios and averages`;
+            document.getElementById("avgCombinedNote").textContent = isEveryone()
+                ? "Every user's own numbers in the games they submitted, added up. Per user: Maps & modes → User."
+                : "";
+            const combined = document.getElementById("avgCombined");
+            combined.innerHTML = "";
+            combined.append(...summaryTiles(data.summary, isPlayer, true));
+            layoutTiles(combined);
+        }
+
+        // ---------------------------------------------------------------- recent games
+
+        async function loadGames() {
+            const data = await api("/games/search", { json: requestBody({
+                sort: state.sort, order: state.order, page: state.page, limit: PAGE_SIZE }) });
+            const body = document.getElementById("gameTable");
+            body.innerHTML = "";
+            const player = filtersForm.elements.player.value.trim();
+            document.getElementById("finalsHeader").textContent = player ? "Their FK" : "FK";
+            if (!data.games.length) emptyRow(body, 10, data.total ? "No games on this page." : "No games match.");
+
+            data.games.forEach(game => {
+                const line = player ? game.player : null;
+                const result = line ? (line.won === 1 ? true : line.won === 0 ? false : null) : game.result;
+                const flagged = game.flagged_count ? el("span", "tag tag-flagged", String(game.flagged_count)) : "-";
+                // their (or the submitter's) line, like the mod's: K D FD beds, bed lost / kept, clutch
+                const who = line ? { k: line.kills, d: line.deaths, fd: line.final_deaths, beds: line.beds_broken, bed: line.bed_lost }
+                    : { k: game.self_kills, d: game.self_deaths, fd: game.self_final_deaths, beds: game.self_beds, bed: game.self_bed_lost };
+                const mapCell = el("td");
+                mapCell.append(el("div", "", game.map || "?"));
+                if (who.k !== null && who.k !== undefined) {
+                    const sub = el("div", "row-sub", `K ${who.k} · D ${who.d} · FD ${who.fd} · Beds ${who.beds}`);
+                    if (who.bed !== null && who.bed !== undefined) {
+                        sub.append(" · ");
+                        sub.appendChild(mcSpan(who.bed ? "bed lost" : "bed kept", who.bed ? "c" : "a"));
+                    }
+                    mapCell.appendChild(sub);
+                }
+                const resultCell = cell(resultEl(result));
+                if (result === true || result === "WIN") {
+                    if (who.bed) resultCell.appendChild(el("span", "mini-badge clutch", "CLUTCH"));
+                }
+                const tr = row([
+                    localTime(game.timestamp), el("span", "tag", game.mode_name || game.mode || "?"), mapCell,
+                    resultCell,
+                    cell(line ? `${line.final_kills}` : (game.self_final_kills ?? "-"), "num"),
+                    cell(game.player_count, "num"), cell(flagged, "num"), cell(game.tagged_count ? n(game.tagged_count) : "-", "num"),
+                    cell(durationText(game.duration), "num"),
+                    game.submitted_by ? whoText(game.submitted_by, game.submitter_name) : "-",
+                ], "clickable" + (game.duplicate_of ? " duplicate" : ""));
+                tr.onclick = () => openGame(game.id);
+                body.appendChild(tr);
+            });
+
+            const pages = Math.max(1, Math.ceil(data.total / PAGE_SIZE));
+            document.getElementById("gameCount").textContent = `${n(data.total)} games`;
+            document.getElementById("pageInfo").textContent = `Page ${state.page} of ${pages}`;
+            document.getElementById("prevPage").disabled = state.page <= 1;
+            document.getElementById("nextPage").disabled = state.page >= pages;
+            document.querySelectorAll("[data-view=recent] th[data-sort]").forEach(th => {
+                th.classList.toggle("sorted", th.dataset.sort === state.sort);
+                th.dataset.order = th.dataset.sort === state.sort ? state.order : "";
+            });
+        }
+
+        document.querySelectorAll("[data-view=recent] th[data-sort]").forEach(th => th.addEventListener("click", () => {
+            if (state.sort === th.dataset.sort) state.order = state.order === "desc" ? "asc" : "desc";
+            else {
+                state.sort = th.dataset.sort;
+                state.order = ["map", "mode", "submitter"].includes(state.sort) ? "asc" : "desc";
+            }
+            state.page = 1;
+            saveToUrl();
+            loadGames().catch(showError);
+        }));
+        document.getElementById("prevPage").onclick = () => { state.page--; saveToUrl(); loadGames().catch(showError); };
+        document.getElementById("nextPage").onclick = () => { state.page++; saveToUrl(); loadGames().catch(showError); };
+
+        // ---------------------------------------------------------------- maps & modes
+
+        let breakdownData = null, breakdownSort = null;
+
+        async function loadBreakdown() {
+            breakdownData = await api("/games/breakdown", { json: requestBody({ group: state.group }) });
+            breakdownSort = null;
+            drawBreakdown();
+        }
+
+        function drawBreakdown() {
+            const table = document.getElementById("breakdownTable");
+            table.innerHTML = "";
+            const cols = COLUMN_SETS[state.cols];
+            const thead = el("thead"), headRow = el("tr");
+            [[GROUP_NAMES[state.group]], ...cols].forEach((c, i) => {
+                const th = el("th", i ? "num" : "", c[0]);
+                if (COLUMN_TIPS[c[0]]) th.title = COLUMN_TIPS[c[0]];
+                th.dataset.sort = i;
+                if (breakdownSort && breakdownSort.i === i) { th.classList.add("sorted"); th.dataset.order = breakdownSort.desc ? "desc" : "asc"; }
+                th.onclick = () => {
+                    breakdownSort = breakdownSort && breakdownSort.i === i ? { i, desc: !breakdownSort.desc } : { i, desc: i !== 0 };
+                    drawBreakdown();
+                };
+                headRow.appendChild(th);
+            });
+            thead.appendChild(headRow);
+
+            const body = el("tbody");
+            const rows = [...breakdownData.rows];
+            if (breakdownSort) {
+                const key = breakdownSort.i === 0 ? (r => r.key.toLowerCase()) : cols[breakdownSort.i - 1][2];
+                rows.sort((a, b) => {
+                    const va = key(a) ?? -Infinity, vb = key(b) ?? -Infinity;
+                    return (va < vb ? -1 : va > vb ? 1 : 0) * (breakdownSort.desc ? -1 : 1);
+                });
+            }
+            const all = { key: "All games", ...breakdownData.all };
+            [all, ...rows].forEach((r, i) => {
+                const tr = row([r.key, ...cols.map(c => cell(c[1](r), "num"))], i === 0 ? "total-row" : "");
+                const filterField = { map: "map", mode: "mode", user: "submitter", time: "time_of_day", day: "weekday" }[state.group];
+                if (i > 0 && filterField && !r.key.startsWith("Unknown")) {
+                    tr.classList.add("clickable");
+                    tr.title = "Show only these games";
+                    tr.onclick = () => {
+                        filtersForm.elements[filterField].value = r.key;
+                        state.tab = "recent";
+                        state.page = 1;
+                        refresh();
+                    };
+                }
+                body.appendChild(tr);
+            });
+            if (!rows.length) emptyRow(body, cols.length + 1, "No games in this time frame.");
+            table.append(thead, body);
+            document.getElementById("breakdownNote").textContent = {
+                time: "Times are in your timezone. Click a row to see those games.",
+                day: "Days are in your timezone. Click a row to see those games.",
+                lobby: "Tagged: a player with any tag (blacklist, Urchin...) outside the team.",
+            }[state.group] || "Click a row to see those games.";
+        }
+
+        // ---------------------------------------------------------------- trends
+
+        let trendData = null;
+
+        async function loadTrend() {
+            trendData = await api("/games/trend", { json: requestBody({ bucket: state.bucket }) });
+            drawTrend();
+        }
+
+        function openRange(point) {
+            // a day / week / month dot: show those games
+            const start = new Date(point.start.replace(" ", "T") + "Z"), end = new Date(point.end.replace(" ", "T") + "Z");
+            end.setDate(end.getDate() - 1);
+            const iso = d => `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}-${String(d.getDate()).padStart(2, "0")}`;
+            state.frame = "custom";
+            state.since = iso(start);
+            state.until = iso(end);
+            document.getElementById("customSince").value = state.since;
+            document.getElementById("customUntil").value = state.until;
+            state.tab = "recent";
+            state.page = 1;
+            refresh();
+        }
+
+        function drawTrend() {
+            if (!trendData) return;
+            const metric = METRICS[state.metric];
+            const points = trendData.points.map(p => ({
+                label: p.label, value: p[state.metric],
+                tip: [state.bucket === "game" ? `${p.label} (last ${Math.min(10, p.games)} games)` : p.label,
+                      `${metric.label}: ${metric.fmt(p[state.metric])}`,
+                      `${p.games} games · ${p.wins}W ${p.losses}L`, `FKDR ${dec(p.fkdr)} · ${dec(p.finals_pg)} finals/game`,
+                      state.bucket === "game" ? "Click to open this game" : "Click to list these games"],
+                onClick: state.bucket === "game" ? () => openGame(p.game) : () => openRange(p),
+            }));
+            lineChart(document.getElementById("trendChart"), points,
+                      { average: trendData.average[state.metric], format: metric.fmt, percent: metric.percent, time: metric.time });
+            document.getElementById("trendCaption").textContent = state.bucket === "game"
+                ? "Each dot is the average over the last 10 games, so one lucky or bad game doesn't spike the line. The dashed line is the average over the whole time frame."
+                : `Each dot is every game in that ${state.bucket}${state.bucket === "week" ? " (Monday to Sunday)" : ""}. The dashed line is the average over the whole time frame.`;
+
+            const activity = document.getElementById("activityWrap");
+            activity.hidden = state.bucket === "game";
+            if (!activity.hidden) {
+                document.getElementById("activityTitle").textContent = `Games per ${state.bucket}`;
+                columnChart(document.getElementById("activityChart"), trendData.points.map(p => ({
+                    label: p.label, value: p.count, onClick: () => openRange(p) })));
+            }
+        }
+
+        let resizeTimer;
+        window.addEventListener("resize", () => {
+            clearTimeout(resizeTimer);
+            resizeTimer = setTimeout(() => { if (state.tab === "trend") drawTrend(); }, 150);
         });
+
+        // ---------------------------------------------------------------- players
+
+        async function loadPlayers() {
+            const data = await api("/games/players", { json: requestBody() });
+            const fill = (table, rows, empty, withTag) => {
+                table.innerHTML = "";
+                const cols = ["Player", ...(withTag ? ["Tag"] : []), "Star", "FKDR", "Games", "Their W/L", "Finals", "Last seen"];
+                const thead = el("thead"), hr = el("tr");
+                cols.forEach((c, i) => hr.appendChild(el("th", i > (withTag ? 1 : 0) && c !== "Last seen" ? "num" : "", c)));
+                thead.appendChild(hr);
+                const body = el("tbody");
+                if (!rows.length) emptyRow(body, cols.length, empty);
+                rows.forEach(r => body.appendChild(row([
+                    cell(playerLink(r.username, r.uuid, r.nick, r.main)),
+                    ...(withTag ? [cell(r.tag ? tagEl(r.tag, { nick: r.nick }) : "-")] : []),
+                    cell(r.nick ? "-" : starEl(r.star), "num"), cell(statEl("fkdr", r.nick ? null : r.fkdr), "num"),
+                    cell(r.games, "num"), cell(`${r.wins || 0}W ${r.losses || 0}L`, "num"), cell(n(r.final_kills), "num"),
+                    localTime(r.last_seen),
+                ])));
+                table.append(thead, body);
+            };
+            fill(document.getElementById("flaggedTable"), data.flagged_players, "No blacklisted players met in these games.", true);
+            fill(document.getElementById("topPlayersTable"), data.top_players, "No players.", true);
+        }
+
+        // ---------------------------------------------------------------- loading
+
+        const TAB_LOADERS = { recent: loadGames, breakdown: loadBreakdown, trend: loadTrend, players: loadPlayers,
+                              averages: loadAverages };
+        let refreshToken = 0;
+
+        // outlines the filters that are set, and counts them next to Reset
+        function markFilters() {
+            filtersForm.querySelectorAll(".filter-field").forEach(f => {
+                const control = f.querySelector("select, input[type=search]");
+                f.classList.toggle("is-set", !!(control && control.value.trim()));
+            });
+            const on = Object.keys(filterValues()).length;
+            document.getElementById("filterCount").textContent = on ? `${on} filter${on === 1 ? "" : "s"} on` : "";
+            document.getElementById("resetFilters").disabled = !on;
+        }
+
+        async function refresh() {
+            const token = ++refreshToken;
+            syncControls();
+            syncSearchableSelects();
+            markFilters();
+            saveToUrl();
+            try {
+                await Promise.all([loadSummary(), loadPlayerCard(), TAB_LOADERS[state.tab]()]);
+            } catch (error) {
+                if (token === refreshToken) showError(error);
+            }
+        }
+
+        function showError(error) {
+            console.error(error);
+            document.getElementById("summaryNote").textContent = `Could not load: ${error.message}`;
+        }
+
+        function onPick(container, attr, apply) {
+            container.querySelectorAll(`[data-${attr}]`).forEach(b => b.addEventListener("click", () => apply(b.dataset[attr])));
+        }
+
+        onPick(document.getElementById("frames"), "frame", v => { state.frame = v; state.page = 1; refresh(); });
+        onPick(document.getElementById("tabs"), "tab", v => {
+            state.tab = v;
+            syncControls();
+            saveToUrl();
+            TAB_LOADERS[v]().catch(showError);
+        });
+        onPick(document.getElementById("groups"), "group", v => { state.group = v; syncControls(); saveToUrl(); loadBreakdown().catch(showError); });
+        onPick(document.getElementById("columnSets"), "cols", v => { state.cols = v; syncControls(); saveToUrl(); drawBreakdown(); });
+        onPick(document.getElementById("metrics"), "metric", v => { state.metric = v; syncControls(); saveToUrl(); drawTrend(); });
+        onPick(document.getElementById("buckets"), "bucket", v => { state.bucket = v; syncControls(); saveToUrl(); loadTrend().catch(showError); });
+
+        ["customSince", "customUntil"].forEach(id => document.getElementById(id).addEventListener("change", () => {
+            state.since = document.getElementById("customSince").value;
+            state.until = document.getElementById("customUntil").value;
+            state.page = 1;
+            refresh();
+        }));
+
+        let typingTimer;
+        filtersForm.addEventListener("input", event => {
+            clearTimeout(typingTimer);
+            const typing = event.target.type === "search";
+            typingTimer = setTimeout(() => { state.page = 1; refresh(); }, typing ? 400 : 0);
+        });
+        filtersForm.addEventListener("submit", event => event.preventDefault());
+        document.getElementById("resetFilters").onclick = () => {
+            filtersForm.reset();
+            Object.assign(state, DEFAULTS);
+            refresh();
+        };
+
+        // the player window's "Show their games on the page"
+        playerModalHooks.showGames = info => {
+            filtersForm.elements.player.value = info.uuid || info.username;
+            state.page = 1;
+            state.tab = "recent";
+            refresh();
+            window.scrollTo({ top: 0, behavior: "smooth" });
+        };
+
+        // ---------------------------------------------------------------- start
+
+        loadFromUrl();
+        syncControls();
+        loadFilterOptions().catch(console.error).finally(refresh);
 {% endblock %}

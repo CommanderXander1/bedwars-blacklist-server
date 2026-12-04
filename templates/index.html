@@ -3,658 +3,310 @@
 {% block content %}
         <div class="content">
 
-            <h1 class="page-title">BLACKLIST</h1>
+            <h1 class="page-title">Blacklist</h1>
 
             <div class="stats">
-
                 <div class="stat-card">
-                    <div class="stat-label">TOTAL BLACKLISTED</div>
-                    <div class="stat-value" id="totalPlayers">
-                        {{ total_players }}
-                    </div>
+                    <div class="stat-label">Blacklisted players</div>
+                    <div class="stat-value" id="totalPlayers">{{ total_players }}</div>
                 </div>
-
                 <div class="stat-card recent">
-                    <div class="stat-label">ADDED IN LAST 7 DAYS</div>
-                    <div class="stat-value" id="recentPlayers">
-                        {{ recent_players }}
-                    </div>
+                    <div class="stat-label">Added in the last 7 days</div>
+                    <div class="stat-value" id="recentPlayers">{{ recent_players }}</div>
                 </div>
-
             </div>
 
             <div class="tag-summary">
-                <div class="tag-summary-title">BLACKLIST TAGS</div>
-
+                <div class="tag-summary-title">Tags <span class="hint">(click to filter)</span></div>
                 <div class="tag-counts" id="tagCounts">
                     {% for tag, count in tag_counts.items() %}
-                        <div class="tag-count">
+                        <button type="button" class="tag-count" data-tag="{{ tag }}">
                             <span class="tag-count-name">{{ tag }}</span>
                             <span class="tag-count-number">{{ count }}</span>
-                        </div>
+                        </button>
                     {% else %}
-                        <span class="no-tags">No tags found.</span>
+                        <span class="no-tags">No tags yet.</span>
                     {% endfor %}
                 </div>
             </div>
 
             <section class="section">
-
                 <div class="section-header">
-                    <div class="section-title">SEARCH BLACKLIST</div>
-
+                    <div class="section-title" id="listTitle">Players</div>
                     <div class="section-actions">
-                        <button
-                            class="btn btn-blue"
-                            onclick="openModal('addModal')"
-                        >
-                            + ADD PLAYER
-                        </button>
+                        <button class="btn btn-blue" onclick="openModal('addModal')">+ Add player</button>
                     </div>
                 </div>
 
-                <div class="search-container">
-                    <input
-                        type="text"
-                        id="searchInput"
-                        class="search-input"
-                        placeholder="Search players or tags..."
-                        autocomplete="off"
-                        aria-label="Search blacklist"
-                    >
+                <div class="search-container search-row">
+                    <input type="search" id="searchInput" class="search-input"
+                           placeholder="Search the blacklist, or type any player and press Enter to look them up" autocomplete="off" aria-label="Search blacklist">
+                    <select id="tagFilter" class="form-control" aria-label="Tag">
+                        <option value="">All tags</option>
+                        {% for t in tag_types %}<option value="{{ t }}">{{ t }}</option>{% endfor %}
+                    </select>
+                    <button type="button" class="btn btn-blue" id="lookupButton" disabled
+                            title="Stats and tags for any player, on the blacklist or not. With your Hypixel / Urchin keys from Settings it fetches the latest.">Look up</button>
+                </div>
+                <div class="search-container lookup-hint" id="lookupHint" hidden>
+                    <span id="lookupHintText"></span>
+                    <button type="button" class="btn btn-gray btn-small" id="lookupHintButton">Look up their stats and tags</button>
                 </div>
 
                 <div class="table-wrapper">
-                    <table>
+                    <table class="sortable">
                         <thead>
                             <tr>
-                                <th>PLAYER</th>
-                                <th>TAG</th>
+                                <th data-sort="username" data-type="text">Player</th>
+                                <th data-sort="tag" data-type="text">Tag</th>
+                                <th data-sort="star">Star</th>
+                                <th data-sort="fkdr" class="num">FKDR</th>
+                                <th data-sort="wlr" class="num">WLR</th>
+                                <th data-sort="finals" class="num">Finals</th>
+                                <th data-sort="games_seen" class="num">Games seen</th>
+                                <th data-sort="added_by" data-type="text">Added by</th>
+                                <th data-sort="timestamp" data-type="text">Added</th>
                             </tr>
                         </thead>
-
                         <tbody id="playerTable">
-
                             {% for player in players %}
-
-                                {% set player_name = player[0] or 'Unknown' %}
-                                {% set player_tag = player[2] or 'Uncategorized' %}
-                                {% set player_head = player[6] or player_name %}
-
-                                <tr
-                                    class="player-row"
-                                    data-search="{{ (player_name ~ ' ' ~ player_tag)|lower }}"
-                                    data-player="{{ player|tojson|forceescape }}"
-                                >
+                                <tr class="player-row" data-index="{{ loop.index0 }}">
                                     <td>
                                         <div class="player-cell">
-                                            <img
-                                                class="player-head"
-                                                src="https://api.mcheads.org/head/{{ player_head|urlencode }}/32"
-                                                onerror="this.onerror=null; this.src=document.body.dataset.defaultHead;"
-                                                alt="{{ player_name }}'s Minecraft head"
-                                                loading="lazy"
-                                            >
-
-                                            <span class="player-name">
-                                                {{ player_name }}
-                                            </span>
+                                            <img class="player-head"
+                                                 src="https://api.mcheads.org/head/{{ (player.uuid or player.username)|urlencode }}/32"
+                                                 onerror="this.onerror=null; this.src=document.body.dataset.defaultHead;"
+                                                 alt="" loading="lazy">
+                                            <span class="player-name">{{ player.username }}</span>
+                                            <span class="main-slot"></span>
+                                            {% if player.nick %}<span class="nick-slot"></span>{% elif player.alt_for %}<span class="mini-badge">ALT</span>{% endif %}
                                         </div>
                                     </td>
-
-                                    <td>
-                                        <span class="tag">{{ player_tag }}</span>
-                                    </td>
+                                    <td><span class="tag-slot">{{ player.tag }}</span></td>
+                                    <td data-stat="star"></td>
+                                    <td class="num" data-stat="fkdr"></td>
+                                    <td class="num" data-stat="wlr"></td>
+                                    <td class="num" data-stat="finals"></td>
+                                    <td class="num">{{ player.games_seen or 0 }}</td>
+                                    <td>{{ player.added_by or '-' }}{% if player.added_by_name and player.added_by_name|lower != (player.added_by or '')|lower %} ({{ player.added_by_name }}){% endif %}</td>
+                                    <td class="local-time" data-time="{{ player.timestamp or '' }}"></td>
                                 </tr>
-
                             {% else %}
-                                <tr class="empty-row">
-                                    <td colspan="2" class="empty-state">
-                                        No players found.
-                                    </td>
-                                </tr>
+                                <tr class="empty-row"><td colspan="9" class="empty-state">No players yet.</td></tr>
                             {% endfor %}
-
                         </tbody>
                     </table>
                 </div>
-
             </section>
         </div>
 {% endblock %}
 
 {% block modals %}
-    <!-- ADD PLAYER MODAL -->
-
     <div class="modal" id="addModal">
         <div class="modal-box">
-
             <div class="modal-header">
-                <h2>ADD PLAYER</h2>
-                <button
-                    class="close-btn"
-                    onclick="closeModal('addModal')"
-                    aria-label="Close"
-                >&times;</button>
+                <h2>Add player</h2>
+                <button class="close-btn" onclick="closeModal('addModal')" aria-label="Close">&times;</button>
             </div>
-
             <div class="modal-body">
-
                 <div id="addMessage" class="message"></div>
-
                 <form id="addForm">
-
                     <div class="form-group">
-                        <label>PLAYER USERNAME</label>
-                        <input
-                            type="text"
-                            name="username"
-                            class="form-control"
-                            required
-                        >
+                        <label>Username</label>
+                        <input type="text" name="username" class="form-control" required pattern="[A-Za-z0-9_]{1,16}">
                     </div>
-
                     <div class="form-group">
-                        <label>BLACKLIST TAG</label>
-                        <select
-                            name="tag"
-                            class="form-control"
-                            required
-                        >
+                        <label class="filter-check"><input type="checkbox" name="nick" value="1"> This name is a nick (stored as typed, no Mojang lookup)</label>
+                    </div>
+                    <div class="form-group">
+                        <label>Tag</label>
+                        <select name="tag" class="form-control" required>
                             <option value="" selected disabled></option>
-                            <option value="blatant">Blatant</option>
-                            <option value="closet">Closet</option>
-                            <option value="sniper">Sniper</option>
-                            <option value="booster">Booster</option>
-                            <option value="toggler">Toggler</option>
-                            <option value="alt">Alt</option>
+                            {% for t in tag_types %}<option value="{{ t }}">{{ t|capitalize }}</option>{% endfor %}
                         </select>
                     </div>
-
                     <div class="form-group">
-                        <label>NOTE / REASON</label>
-                        <textarea
-                            name="note"
-                            class="form-control"
-                        ></textarea>
+                        <label>Alt for (main account, optional)</label>
+                        <input type="text" name="alt_for" class="form-control" pattern="[A-Za-z0-9_]{1,16}">
                     </div>
-
+                    <div class="form-group">
+                        <label>Notes</label>
+                        <textarea name="notes" class="form-control" maxlength="1000"></textarea>
+                    </div>
                     <div class="modal-footer">
-                        <button
-                            type="button"
-                            class="btn btn-gray"
-                            onclick="closeModal('addModal')"
-                        >
-                            CANCEL
-                        </button>
-
-                        <button type="submit" class="btn btn-blue">
-                            ADD PLAYER
-                        </button>
+                        <button type="button" class="btn btn-gray" onclick="closeModal('addModal')">Cancel</button>
+                        <button type="submit" class="btn btn-blue">Add player</button>
                     </div>
-
                 </form>
             </div>
         </div>
     </div>
 
-    <!-- PLAYER PROFILE MODAL -->
-
-    <div class="modal" id="profileModal">
-
-        <div class="modal-box">
-
-            <div class="modal-header">
-                <h2>PLAYER PROFILE</h2>
-
-                <button
-                    class="close-btn"
-                    onclick="closeModal('profileModal')"
-                    aria-label="Close"
-                >&times;</button>
-            </div>
-
-            <div class="modal-body" id="profileContent"></div>
-
-        </div>
-    </div>
+    {% include "_player_modals.html" %}
 {% endblock %}
 
 {% block scripts %}
-        // PLAYER SEARCH
+        const players = {{ players|tojson }};
+        const isAdmin = {{ 'true' if is_admin else 'false' }};
+        const gamesUrl = "{{ url_for('games') }}";
+        const tableBody = document.getElementById("playerTable");
+        const rows = Array.from(document.querySelectorAll("#playerTable .player-row"));
+
+        // colored stats + local times
+        rows.forEach(row => {
+            const p = players[row.dataset.index];
+            row.dataset.search = [p.username, p.tag, tagName(p.tag), p.notes, p.added_by, p.added_by_name, p.alt_for, p.main && p.main.name, p.nick ? "nick" : ""].join(" ").toLowerCase();
+            const main = mainEl(p.main);
+            if (main) {
+                openPlayerOn(main.querySelector("a"), p.main.name, p.main.uuid, false);
+                row.querySelector(".main-slot").replaceWith(main);
+            }
+            row.querySelector(".tag-slot").replaceWith(tagEl(p.tag, { nick: p.nick }));
+            const nick = row.querySelector(".nick-slot");
+            if (nick) nick.replaceWith(nickBadge());
+            row.querySelectorAll("[data-stat]").forEach(td => {
+                const key = td.dataset.stat;
+                td.appendChild(key === "star" ? (p.star === null ? mcSpan("-", "8") : starEl(p.star)) : statEl(key, p[key]));
+            });
+            const time = row.querySelector(".local-time");
+            time.textContent = localTime(time.dataset.time);
+        });
+
+        document.querySelectorAll(".tag-count-name").forEach(x => { x.textContent = tagName(x.textContent); });
+        document.querySelectorAll('select[name="tag"] option, #tagFilter option').forEach(o => { if (o.value) o.textContent = tagName(o.value); });
+
+        // SEARCH + TAG FILTER
 
         const searchInput = document.getElementById("searchInput");
+        const tagFilter = document.getElementById("tagFilter");
 
-        const playerRows = Array.from(
-            document.querySelectorAll(".player-row")
-        );
-
-        searchInput.addEventListener("input", function () {
-            const query = this.value.toLowerCase().trim();
-            let visibleCount = 0;
-
-            playerRows.forEach(row => {
-                const matches = row.dataset.search.includes(query);
-
-                row.hidden = !matches;
-
-                if (matches) {
-                    visibleCount++;
-                }
+        function applyFilters() {
+            const query = searchInput.value.toLowerCase().trim();
+            const tag = tagFilter.value;
+            let visible = 0;
+            rows.forEach(row => {
+                const p = players[row.dataset.index];
+                row.hidden = !(row.dataset.search.includes(query) && (!tag || p.tag === tag));
+                if (!row.hidden) visible++;
             });
+            document.getElementById("listTitle").textContent = visible === rows.length ? "Players" : `Players (${visible} of ${rows.length})`;
+            document.querySelectorAll(".tag-count").forEach(b => b.classList.toggle("active", b.dataset.tag === tag));
 
             let emptyRow = document.querySelector(".search-empty-row");
-
-            if (visibleCount === 0) {
+            if (visible === 0 && rows.length) {
                 if (!emptyRow) {
-                    emptyRow = document.createElement("tr");
-                    emptyRow.className = "search-empty-row";
-
-                    const cell = document.createElement("td");
-                    cell.colSpan = 2;
-                    cell.className = "empty-state";
-                    cell.textContent = "No matching players found.";
-
+                    emptyRow = el("tr", "search-empty-row");
+                    const cell = el("td", "empty-state", "No matching players.");
+                    cell.colSpan = 9;
                     emptyRow.appendChild(cell);
-
-                    document.getElementById("playerTable").appendChild(emptyRow);
+                    tableBody.appendChild(emptyRow);
                 }
             } else if (emptyRow) {
                 emptyRow.remove();
             }
+        }
+        // LOOK UP ANY PLAYER (blacklisted or not)
+
+        const lookupButton = document.getElementById("lookupButton");
+        const lookupHint = document.getElementById("lookupHint");
+        const lookupName = () => {
+            const q = searchInput.value.trim();
+            return /^[A-Za-z0-9_]{1,16}$/.test(q) || /^[0-9a-fA-F]{8}-?([0-9a-fA-F]{4}-?){3}[0-9a-fA-F]{12}$/.test(q) ? q : null;
+        };
+        const listed = q => players.find(p => p.username.toLowerCase() === q.toLowerCase()
+            || (p.uuid && p.uuid.replace(/-/g, "") === q.replace(/-/g, "").toLowerCase()));
+        function updateLookup() {
+            const q = lookupName();
+            lookupButton.disabled = !q;
+            lookupButton.textContent = q ? `Look up ${q.length > 16 ? "uuid" : q}` : "Look up";
+            lookupHint.hidden = !q || !!listed(q);
+            if (q) document.getElementById("lookupHintText").textContent = `${q} isn't on the blacklist.`;
+        }
+        const lookup = () => { const q = lookupName(); if (q) lookupPlayer(q); };
+        lookupButton.addEventListener("click", lookup);
+        document.getElementById("lookupHintButton").addEventListener("click", lookup);
+        searchInput.addEventListener("keydown", event => {
+            if (event.key === "Enter") { event.preventDefault(); lookup(); }
         });
+        searchInput.addEventListener("input", updateLookup);
+        searchInput.addEventListener("input", applyFilters);
+        tagFilter.addEventListener("change", applyFilters);
+        document.querySelectorAll(".tag-count").forEach(button => button.addEventListener("click", () => {
+            tagFilter.value = tagFilter.value === button.dataset.tag ? "" : button.dataset.tag;
+            applyFilters();
+        }));
 
-        // PLAYER DATA
+        // SORTING
 
-        /*
-            Database row structure:
-
-            player[0] = username
-            player[1] = added_by
-            player[2] = tag
-            player[3] = notes
-            player[4] = time_added
-            player[5] = stats
-            player[6] = uuid
-        */
-
-        function getPlayerData(player) {
-
-            // Support both database arrays and dictionaries.
-
-            if (Array.isArray(player)) {
-                return {
-                    username: player[0],
-                    addedBy: player[1],
-                    tag: player[2],
-                    notes: player[3],
-                    timeAdded: player[4],
-                    stats: player[5],
-                    uuid: player[6]
+        let sortKey = "timestamp", sortDesc = true;
+        document.querySelectorAll("th[data-sort]").forEach(th => {
+            th.addEventListener("click", () => {
+                const key = th.dataset.sort, text = th.dataset.type === "text";
+                sortDesc = sortKey === key ? !sortDesc : !text || key === "timestamp";
+                sortKey = key;
+                const value = p => {
+                    const v = p[key];
+                    if (v === null || v === undefined) return text ? "" : -Infinity;
+                    return text ? String(v).toLowerCase() : v;
                 };
-            }
-
-            return {
-                username: player.username ?? player.name,
-                addedBy: player.added_by ?? player.addedBy,
-                tag: player.tag,
-                notes: player.notes ?? player.note,
-                timeAdded: player.time_added ?? player.timeAdded,
-                stats: player.stats,
-                uuid: player.uuid
-            };
-        }
-
-        // PROFILE DETAIL CARD
-
-        function createDetail(icon, label, value, extraClass = "") {
-
-            const card = document.createElement("div");
-            card.className = "profile-detail";
-
-            const iconElement = document.createElement("div");
-            iconElement.className = "detail-icon";
-            iconElement.textContent = icon;
-
-            const content = document.createElement("div");
-            content.className = "detail-content";
-
-            const labelElement = document.createElement("div");
-            labelElement.className = "detail-label";
-            labelElement.textContent = label;
-
-            const valueElement = document.createElement("div");
-            valueElement.className = `detail-value ${extraClass}`;
-            valueElement.textContent =
-                value !== null && value !== undefined && value !== ""
-                    ? String(value)
-                    : "N/A";
-
-            content.append(labelElement, valueElement);
-            card.append(iconElement, content);
-
-            return card;
-        }
-
-        // STATS DASHBOARD
-
-        function createStatsSection(stats) {
-
-            const section = document.createElement("div");
-            section.className = "profile-stats";
-
-            const header = document.createElement("div");
-            header.className = "profile-stats-header";
-
-            const title = document.createElement("div");
-            title.className = "profile-stats-title";
-
-            const titleIcon = document.createElement("span");
-            titleIcon.textContent = "▥";
-
-            const titleText = document.createElement("span");
-            titleText.textContent = "STATS";
-
-            // Remove the default title styling from the icon.
-            title.append(titleIcon, titleText);
-
-            const status = document.createElement("span");
-            status.className = "stats-status";
-
-            header.append(title, status);
-
-            const body = document.createElement("div");
-            body.className = "profile-stats-body";
-
-            const noStats =
-                stats === null ||
-                stats === undefined ||
-                stats === "" ||
-                stats === "none" ||
-                stats === "None" ||
-                (typeof stats === "object" &&
-                    !Array.isArray(stats) &&
-                    Object.keys(stats).length === 0);
-
-            if (noStats) {
-
-                status.textContent = "NO STATS AVAILABLE";
-
-                const empty = document.createElement("div");
-                empty.className = "stats-empty";
-
-                const emptyIcon = document.createElement("div");
-                emptyIcon.className = "stats-empty-icon";
-                emptyIcon.textContent = "ⓘ";
-
-                const emptyContent = document.createElement("div");
-
-                const emptyTitle = document.createElement("div");
-                emptyTitle.className = "stats-empty-title";
-                emptyTitle.textContent = "No statistics available for this player yet.";
-
-                const emptyDescription = document.createElement("div");
-                emptyDescription.className = "stats-empty-description";
-                emptyDescription.textContent = "Stats will appear here in the future!";
-
-                emptyContent.append(emptyTitle, emptyDescription);
-                empty.append(emptyIcon, emptyContent);
-
-                body.appendChild(empty);
-
-            } else {
-
-                status.textContent = "PLAYER STATISTICS";
-
-                const grid = document.createElement("div");
-                grid.className = "stats-grid";
-
-                let statEntries;
-
-                if (typeof stats === "string") {
-                    try {
-                        stats = JSON.parse(stats);
-                    } catch {
-                        stats = {};
-                    }
-                }
-
-                if (Array.isArray(stats)) {
-                    statEntries = stats.map((value, index) => [
-                        `Stat ${index + 1}`,
-                        value
-                    ]);
-                } else if (typeof stats === "object" && stats !== null) {
-                    statEntries = Object.entries(stats);
-                } else {
-                    statEntries = [["Stats", stats]];
-                }
-
-                if (statEntries.length === 0) {
-                    status.textContent = "NO STATS AVAILABLE";
-
-                    const empty = document.createElement("div");
-                    empty.className = "stats-empty";
-                    empty.textContent = "No statistics available for this player yet.";
-
-                    body.appendChild(empty);
-
-                } else {
-
-                    statEntries.forEach(([key, value]) => {
-
-                        const card = document.createElement("div");
-                        card.className = "player-stat";
-
-                        const label = document.createElement("div");
-                        label.className = "player-stat-label";
-
-                        label.textContent = String(key)
-                            .replace(/_/g, " ")
-                            .toUpperCase();
-
-                        const statValue = document.createElement("div");
-                        statValue.className = "player-stat-value";
-
-                        if (value !== null && typeof value === "object") {
-                            statValue.textContent = JSON.stringify(value);
-                        } else {
-                            statValue.textContent = String(value ?? "N/A");
-                        }
-
-                        card.append(label, statValue);
-                        grid.appendChild(card);
-                    });
-
-                    body.appendChild(grid);
-                }
-            }
-
-            section.append(header, body);
-
-            return section;
-        }
-
-        // PLAYER PROFILE
-
-        playerRows.forEach(row => {
-
-            row.addEventListener("click", function () {
-
-                try {
-                    const player = JSON.parse(this.dataset.player);
-                    showPlayerProfile(player);
-
-                } catch (error) {
-                    console.error("Could not load player profile:", error);
-                }
-
+                rows.sort((a, b) => {
+                    const va = value(players[a.dataset.index]), vb = value(players[b.dataset.index]);
+                    return (va < vb ? -1 : va > vb ? 1 : 0) * (sortDesc ? -1 : 1);
+                });
+                rows.forEach(r => tableBody.appendChild(r));
+                document.querySelectorAll("th[data-sort]").forEach(h => {
+                    h.classList.toggle("sorted", h === th);
+                    h.dataset.order = h === th ? (sortDesc ? "desc" : "asc") : "";
+                });
             });
-
         });
+        const timeHeader = document.querySelector('th[data-sort="timestamp"]');
+        timeHeader.classList.add("sorted");
+        timeHeader.dataset.order = "desc";
 
-        function showPlayerProfile(player) {
+        // PLAYER WINDOW (the same one as the games page)
 
-            const data = getPlayerData(player);
+        const entryFor = info => players.find(p => (info.uuid && p.uuid === info.uuid)
+            || (!p.uuid && p.username.toLowerCase() === (info.username || "").toLowerCase()));
 
-            const username = data.username || "Unknown";
-            const tag = data.tag || "Uncategorized";
-
-            const content = document.getElementById("profileContent");
-
-            content.innerHTML = "";
-
-            // PROFILE HEADER
-
-            const hero = document.createElement("div");
-            hero.className = "profile-hero";
-
-            const head = document.createElement("img");
-            head.className = "profile-head";
-            head.src = getPlayerHead(data.uuid || username);
-            head.alt = `${username}'s Minecraft head`;
-
-            head.onerror = function () {
-                this.onerror = null;
-                this.src = defaultHead;
+        playerModalHooks.actions = (info, actions) => {
+            const p = entryFor(info);
+            if (!p || !(isAdmin || p.added_by === currentUser)) return;
+            const remove = el("button", "btn btn-red btn-small", "Remove tag");
+            remove.onclick = async () => {
+                if (!confirm(`Remove ${p.username} from the blacklist?`)) return;
+                try {
+                    await api("{{ url_for('remove_player') }}", { json: p.uuid ? { uuid: p.uuid } : { username: p.username } });
+                    window.location.reload();
+                } catch (error) {
+                    alert(error.message);
+                }
             };
+            actions.appendChild(remove);
+        };
 
-            const identity = document.createElement("div");
-            identity.className = "profile-identity";
-
-            const name = document.createElement("div");
-            name.className = "profile-name";
-            name.textContent = username;
-
-            const tagBadge = document.createElement("span");
-            tagBadge.className = "profile-tag";
-            tagBadge.textContent = tag;
-
-            identity.append(name, tagBadge);
-            hero.append(head, identity);
-
-            content.appendChild(hero);
-
-            // INFORMATION CARDS
-
-            const details = document.createElement("div");
-            details.className = "profile-details";
-
-            details.append(
-                createDetail(
-                    "♟",
-                    "ADDED BY",
-                    data.addedBy
-                ),
-
-                createDetail(
-                    "◆",
-                    "TAG",
-                    tag,
-                    "red"
-                ),
-
-                createDetail(
-                    "▤",
-                    "NOTES / REASON",
-                    data.notes
-                ),
-
-                createDetail(
-                    "▦",
-                    "TIME ADDED",
-                    data.timeAdded
-                ),
-
-                createDetail(
-                    "#",
-                    "UUID",
-                    data.uuid || "Not resolved yet"
-                )
-            );
-
-            content.appendChild(details);
-
-            // STATS DASHBOARD
-
-            content.appendChild(createStatsSection(data.stats));
-
-            // FOOTER
-
-            const footer = document.createElement("div");
-            footer.className = "modal-footer";
-
-            const close = document.createElement("button");
-            close.className = "btn btn-gray";
-            close.textContent = "CLOSE";
-
-            close.onclick = function () {
-                closeModal("profileModal");
-            };
-
-            footer.appendChild(close);
-
-            content.appendChild(footer);
-
-            openModal("profileModal");
-        }
+        rows.forEach(row => row.addEventListener("click", () => {
+            const p = players[row.dataset.index];
+            openPlayer(p.username, p.uuid, p.nick);
+        }));
 
         // ADD PLAYER
 
-        document.getElementById("addForm").addEventListener(
-            "submit",
-            async function (event) {
-
-                event.preventDefault();
-
-                const form = event.target;
-                const formData = new FormData(form);
-
-                const payload = {
-                    username: formData.get("username"),
-                    added_by: currentUser,
-                    tag: formData.get("tag"),
-                    notes: formData.get("note")
-                };
-
-                try {
-
-                    const response = await fetch("{{ url_for('add_player') }}", {
-                        method: "POST",
-                        headers: {
-                            "Content-Type": "application/json"
-                        },
-                        body: JSON.stringify(payload)
-                    });
-
-                    const result = await response.json();
-
-                    if (!response.ok) {
-                        throw new Error(
-                            result.message || result.error || "Failed to add player."
-                        );
-                    }
-
-                    showMessage(
-                        "addMessage",
-                        "Player added successfully!",
-                        "success"
-                    );
-
-                    form.reset();
-
-                    window.location.reload();
-
-                } catch (error) {
-
-                    showMessage(
-                        "addMessage",
-                        error.message,
-                        "error"
-                    );
-
-                }
+        document.getElementById("addForm").addEventListener("submit", async function (event) {
+            event.preventDefault();
+            const form = new FormData(event.target);
+            try {
+                await api("{{ url_for('add_player') }}", { json: {
+                    username: form.get("username").trim(),
+                    tag: form.get("tag"),
+                    notes: form.get("notes"),
+                    nick: form.get("nick") === "1",
+                    alt_for: form.get("alt_for").trim() || null
+                } });
+                showMessage("addMessage", "Player added.", "success");
+                window.location.reload();
+            } catch (error) {
+                showMessage("addMessage", error.message, "error");
             }
-        );
-
+        });
 {% endblock %}
