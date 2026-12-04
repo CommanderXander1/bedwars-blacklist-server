@@ -352,8 +352,15 @@ def current_user() -> str | None:
     key = request.headers.get(API_KEY_HEADER)
     if not key:
         return None
-    row = db().execute("SELECT username FROM user WHERE api_key = ?", (hash_api_key(key),)).fetchone()
-    return row[0] if row else None
+    row = db().execute("SELECT username, api_key_plain FROM user WHERE api_key = ?", (hash_api_key(key),)).fetchone()
+    if row is None:
+        return None
+    if row[1] is None:
+        # keys made before they could be shown again were only stored hashed: keep the one the mod just sent,
+        # so Settings can show it from now on
+        db().execute("UPDATE user SET api_key_plain = ? WHERE username = ? AND api_key_plain IS NULL", (key, row[0]))
+        db().commit()
+    return row[0]
 
 
 def is_admin(username: str) -> bool:
@@ -499,11 +506,22 @@ def logout():
 @app.route("/settings/api-key", methods=["POST"])
 @login_required
 def generate_api_key():
-    # replaces the old key, only the hash is stored so the key is shown once
+    # replaces the old key. the hash is what requests are checked against, the key itself is kept so Settings can
+    # show it again
     key = "as_" + secrets.token_urlsafe(32)
-    db().execute("UPDATE user SET api_key = ? WHERE username = ?", (hash_api_key(key), g.user))
+    db().execute("UPDATE user SET api_key = ?, api_key_plain = ? WHERE username = ?", (hash_api_key(key), key, g.user))
     db().commit()
     return jsonify({"success": True, "api_key": key}), 200
+
+
+@app.route("/settings/api-key/show", methods=["POST"])
+@login_required
+def show_api_key():
+    """the user's current api key; null for a key made before keys were kept (it is kept once the mod uses it)"""
+    row = db().execute("SELECT api_key, api_key_plain FROM user WHERE username = ?", (g.user,)).fetchone()
+    if row is None or row[0] is None:
+        return jsonify({"success": True, "api_key": None, "has_key": False}), 200
+    return jsonify({"success": True, "api_key": row[1], "has_key": True}), 200
 
 
 
@@ -2458,7 +2476,8 @@ def init_db(path: str = DB_PATH) -> None:
     if "api_key" not in columns(con, "user"):
         con.execute("ALTER TABLE user ADD COLUMN api_key TEXT")
         con.execute("CREATE UNIQUE INDEX IF NOT EXISTS user_api_key ON user(api_key)")
-    for col in ("hypixel_key", "urchin_key"):  # the user's own keys, for refreshing stats from the website
+    for col in ("hypixel_key", "urchin_key",  # the user's own keys, for refreshing stats from the website
+                "api_key_plain"):  # their api key itself (api_key is its hash), so Settings can show it again
         if col not in columns(con, "user"):
             con.execute(f"ALTER TABLE user ADD COLUMN {col} TEXT")
 

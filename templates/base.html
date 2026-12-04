@@ -162,17 +162,19 @@
                     <label>API key</label>
                     <div class="key-row">
                         <input
-                            type="text"
+                            type="password"
                             id="apiKeyField"
                             class="form-control"
                             readonly
-                            placeholder="{{ 'Key active. Generate a new one if you lost it.' if has_api_key else 'No API key yet' }}"
+                            autocomplete="off"
+                            placeholder="{{ 'Key active. Press Show to see it.' if has_api_key else 'No API key yet' }}"
                         >
-                        <button type="button" class="btn btn-gray" id="copyKeyBtn" disabled>Copy</button>
+                        <button type="button" class="btn btn-gray" id="showKeyBtn" {{ '' if has_api_key else 'disabled' }}>Show</button>
+                        <button type="button" class="btn btn-gray" id="copyKeyBtn" {{ '' if has_api_key else 'disabled' }}>Copy</button>
                     </div>
                     <div class="key-hint">
-                        Send it in the <code>api-key</code> header. The key is only shown once, and
-                        generating a new one replaces the old one.
+                        Put it in the mod (<code>/as</code>, General tab) or send it in the <code>api-key</code> header.
+                        Generating a new one replaces the old one.
                     </div>
                 </div>
 
@@ -377,13 +379,15 @@
                     }
 
                     apiKeyField.value = result.api_key;
-                    apiKeyField.placeholder = "Key active. Generate a new one if you lost it.";
-                    copyKeyBtn.disabled = false;
+                    apiKeyField.type = "text";
+                    apiKeyField.placeholder = "Key active. Press Show to see it.";
+                    showKeyBtn.disabled = copyKeyBtn.disabled = false;
+                    showKeyBtn.textContent = "Hide";
                     apiKeyField.select();
 
                     showMessage(
                         "settingsMessage",
-                        "New key generated. Copy it now, it won't be shown again.",
+                        "New key generated. Put it in the mod: the old key no longer works.",
                         "success"
                     );
 
@@ -435,7 +439,39 @@
             saveStatKeys({ [`${kind}_key`]: "" }, "Key removed.");
         }));
 
+        const showKeyBtn = document.getElementById("showKeyBtn");
+
+        // fills the field with the current key (asked for only when needed); false if it can't be shown
+        async function loadApiKey() {
+            if (apiKeyField.value) return true;
+            try {
+                const result = await api("{{ url_for('show_api_key') }}", { json: {} });
+                if (result.api_key) {
+                    apiKeyField.value = result.api_key;
+                    return true;
+                }
+                showMessage("settingsMessage", result.has_key
+                    ? "This key was made before keys could be shown again. It will show here once the mod has used it, or generate a new one."
+                    : "You don't have an API key yet.", "error");
+            } catch (error) {
+                showMessage("settingsMessage", error.message, "error");
+            }
+            return false;
+        }
+
+        showKeyBtn.addEventListener("click", async function () {
+            if (apiKeyField.type === "text") {
+                apiKeyField.type = "password";
+                showKeyBtn.textContent = "Show";
+                return;
+            }
+            if (!await loadApiKey()) return;
+            apiKeyField.type = "text";
+            showKeyBtn.textContent = "Hide";
+        });
+
         copyKeyBtn.addEventListener("click", async function () {
+            if (!await loadApiKey()) return;
             await navigator.clipboard.writeText(apiKeyField.value);
             copyKeyBtn.textContent = "Copied";
             setTimeout(() => copyKeyBtn.textContent = "Copy", 1200);
