@@ -2486,6 +2486,32 @@ def init_db(path: str = DB_PATH) -> None:
         con.execute("ALTER TABLE player ADD COLUMN alt_for TEXT")
     if "added_by_name" not in cols:
         con.execute("ALTER TABLE player ADD COLUMN added_by_name TEXT")
+    # databases from before stats moved to player_stats have player.stats REFERENCES stats(username). once the empty
+    # stats table is dropped below, sqlite refuses every insert into player ("no such table: main.stats"), so the
+    # table is rebuilt once without that foreign key (all rows and columns kept)
+    if any(fk["table"] == "stats" for fk in con.execute("PRAGMA foreign_key_list(player)")):
+        con.commit()
+        con.execute("PRAGMA foreign_keys = OFF")  # only changeable outside a transaction
+        keep = ", ".join(columns(con, "player"))
+        con.execute("""
+            CREATE TABLE player_rebuilt (
+                username TEXT PRIMARY KEY COLLATE NOCASE,
+                added_by TEXT,
+                tag TEXT NOT NULL CHECK (tag IN ('blatant', 'closet', 'booster', 'sniper', 'toggler', 'alt')),
+                notes TEXT,
+                timestamp DATETIME DEFAULT CURRENT_TIMESTAMP,
+                stats TEXT,
+                uuid TEXT,
+                nick BOOLEAN NOT NULL DEFAULT 0,
+                alt_for TEXT,
+                added_by_name TEXT
+            )
+        """)
+        con.execute(f"INSERT INTO player_rebuilt ({keep}) SELECT {keep} FROM player")
+        con.execute("DROP TABLE player")
+        con.execute("ALTER TABLE player_rebuilt RENAME TO player")
+        con.commit()
+        con.execute("PRAGMA foreign_keys = ON")
     con.execute("CREATE UNIQUE INDEX IF NOT EXISTS player_uuid ON player(uuid)")
     con.execute("CREATE INDEX IF NOT EXISTS player_timestamp ON player(timestamp)")
 
