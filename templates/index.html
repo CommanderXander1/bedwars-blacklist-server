@@ -48,6 +48,7 @@
                     <button type="button" class="btn btn-blue" id="lookupButton" disabled
                             title="Stats and tags for any player, on the blacklist or not. With your Hypixel / Urchin keys from Settings it fetches the latest.">Look up</button>
                 </div>
+                <div class="search-container lookup-hint person-hint" id="personHint" hidden></div>
                 <div class="search-container lookup-hint" id="lookupHint" hidden>
                     <span id="lookupHintText"></span>
                     <button type="button" class="btn btn-gray btn-small" id="lookupHintButton">Look up their stats and tags</button>
@@ -147,6 +148,14 @@
 
 {% block scripts %}
         const players = {{ players|tojson }};
+        // website account -> the minecraft names it has sent games / tags as
+        const accountNames = {{ account_names|tojson }};
+        const accountOf = {};  // any of those names (or the account) -> the account
+        Object.entries(accountNames).forEach(([account, names]) => {
+            accountOf[account.toLowerCase()] = account;
+            names.forEach(name => { accountOf[name.toLowerCase()] = accountOf[name.toLowerCase()] || account; });
+        });
+        players.forEach(p => { if (p.added_by && !accountOf[p.added_by.toLowerCase()]) accountOf[p.added_by.toLowerCase()] = p.added_by; });
         const isAdmin = {{ 'true' if is_admin else 'false' }};
         const gamesUrl = "{{ url_for('games') }}";
         const tableBody = document.getElementById("playerTable");
@@ -156,6 +165,7 @@
         rows.forEach(row => {
             const p = players[row.dataset.index];
             row.dataset.search = [p.username, p.tag, tagName(p.tag), p.notes, p.added_by, p.added_by_name, p.alt_for, p.main && p.main.name, p.nick ? "nick" : ""].join(" ").toLowerCase();
+            row.dataset.addedBy = (p.added_by || "").toLowerCase();
             const main = mainEl(p.main);
             if (main) {
                 openPlayerOn(main.querySelector("a"), p.main.name, p.main.uuid, false);
@@ -183,12 +193,28 @@
         function applyFilters() {
             const query = searchInput.value.toLowerCase().trim();
             const tag = tagFilter.value;
-            let visible = 0;
+            // someone on the site (their account or any minecraft name they've used): every tag they added, too
+            const account = query ? accountOf[query] : null;
+            const addedBy = account ? account.toLowerCase() : null;
+            let visible = 0, theirs = 0;
             rows.forEach(row => {
                 const p = players[row.dataset.index];
-                row.hidden = !(row.dataset.search.includes(query) && (!tag || p.tag === tag));
+                const byThem = addedBy !== null && row.dataset.addedBy === addedBy;
+                if (byThem) theirs++;
+                row.hidden = !((byThem || row.dataset.search.includes(query)) && (!tag || p.tag === tag));
                 if (!row.hidden) visible++;
             });
+            const hint = document.getElementById("personHint");
+            hint.hidden = !account;
+            hint.innerHTML = "";
+            if (account) {
+                const names = accountNames[account] || [];
+                hint.append(el("b", "", account), ` on this site added ${theirs} tag${theirs === 1 ? "" : "s"}`,
+                            names.length ? ` (as ${names.join(", ")})` : "", ", all shown below. ");
+                const games = el("a", "player-link", "Their games");
+                games.href = `${gamesUrl}?submitter=${encodeURIComponent(account)}`;
+                hint.appendChild(games);
+            }
             document.getElementById("listTitle").textContent = visible === rows.length ? "Players" : `Players (${visible} of ${rows.length})`;
             document.querySelectorAll(".tag-count").forEach(b => b.classList.toggle("active", b.dataset.tag === tag));
 
@@ -228,6 +254,13 @@
         searchInput.addEventListener("keydown", event => {
             if (event.key === "Enter") { event.preventDefault(); lookup(); }
         });
+        // ?q=... (the admin page links here to show one user's tags)
+        const startQuery = new URLSearchParams(location.search).get("q");
+        if (startQuery) {
+            searchInput.value = startQuery;
+            applyFilters();
+            updateLookup();
+        }
         searchInput.addEventListener("input", updateLookup);
         searchInput.addEventListener("input", applyFilters);
         tagFilter.addEventListener("change", applyFilters);

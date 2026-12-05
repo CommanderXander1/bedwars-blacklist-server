@@ -303,7 +303,27 @@ function renderGame(game) {
     };
     metaItem("Started", localTime(game.started_at, true));
     metaItem("Length", durationText(game.duration));
-    metaItem("Submitted by", whoText(game.submitted_by, game.submitter_name));
+    const senders = game.submitters || [];
+    if (senders.length > 1) {
+        // sent by several people: each one's side and result; click one to see the game from their side
+        const d = el("div", "", "Sent by: ");
+        senders.forEach((s, i) => {
+            if (i) d.append(", ");
+            const text = `${whoText(s.user, s.name)}${s.team ? ` · ${s.team}` : ""}${s.result ? ` · ${s.result === "WIN" ? "won" : s.result === "LOSS" ? "lost" : s.result.toLowerCase()}` : ""}`;
+            if (s.game === game.id) {
+                d.appendChild(el("b", "", text));
+            } else {
+                const a = el("a", "player-link", text);
+                a.href = "#";
+                a.title = "Open the game as they sent it";
+                a.onclick = e => { e.preventDefault(); openGame(s.game); };
+                d.appendChild(a);
+            }
+        });
+        meta.appendChild(d);
+    } else {
+        metaItem("Submitted by", whoText(game.submitted_by, game.submitter_name));
+    }
     metaItem("Their team", game.my_team);
     metaItem("Server", game.server);
     metaItem("Ended", game.end_reason === "left" ? "left early" : game.end_reason);
@@ -318,7 +338,6 @@ function renderGame(game) {
     metaItem("Lobby", `FKDR ${dec(lobbyFkdr)} · star ${lobbyStar === null ? "-" : Math.round(lobbyStar)} · `
         + `${tagged} tagged · ${lobby.filter(p => p.nick).length} nicks`);
     metaItem("Whole game", `${total("final_kills")} finals · ${total("beds_broken")} beds · ${total("kills")} kills`);
-    metaItem(game.duplicate_of ? "Duplicate of" : "Also sent as", game.duplicate_of || game.duplicates.join(", "));
     content.appendChild(meta);
 
     // players by team, winner first
@@ -345,9 +364,11 @@ function renderGame(game) {
         if (notes.length) teamCell.append(` · ${notes.join(" · ")}`);
         body.appendChild(row([teamCell], "team-row"));
 
+        // everyone who sent this game, by their minecraft name in it
+        const senderNames = new Set((game.submitters || []).map(x => (x.name || "").toLowerCase()).filter(Boolean));
         members.forEach(p => {
             const nameCell = playerLink(p.username, p.nick ? null : p.uuid, p.nick, p.main, { game, entry: p });
-            if (p.self) nameCell.appendChild(el("span", "mini-badge", "SUBMITTER"));
+            if (p.self || senderNames.has((p.username || "").toLowerCase())) nameCell.appendChild(el("span", "mini-badge", "SUBMITTER"));
             if (p.nick && p.skin_hash) {
                 const denick = el("a", "mini-badge denick-link", "DENICK");
                 denick.href = `${DENICK_URL}?hash=${encodeURIComponent(p.skin_hash)}&nick=${encodeURIComponent(p.username)}`;
@@ -542,7 +563,7 @@ function playerGamesTable(info) {
     if (!info.games.length) emptyRow(body, 12, "Not seen in any submitted game.");
     info.games.forEach(g => {
         const tr = row([
-            localTime(g.timestamp), el("span", "tag", g.mode_name || g.mode || "?"), g.map || "?", g.submitted_by ? whoText(g.submitted_by, g.submitter_name) : "-",
+            localTime(g.timestamp), el("span", "tag", g.mode_name || g.mode || "?"), g.map || "?", submittersText(g),
             cell(relationEl(g.relation)),
             cell(g.won === 1 ? mcSpan("Won", "a") : g.won === 0 ? mcSpan("Lost", "c") : mcSpan("?", "7")),
             cell(g.kills, "num"), cell(g.deaths, "num"), cell(g.final_kills, "num"), cell(g.final_deaths, "num"),

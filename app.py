@@ -47,6 +47,17 @@ NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
 SKIN_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
 BACKFILL_INTERVAL = 60 * 60  # seconds between retries for players with no uuid yet
 DUPLICATE_WINDOW = 120  # seconds: same server + starts this close = the same game submitted by two people
+
+
+def own_copy(alias: str = "g") -> str:
+    """
+    sql: the game row is the submitter's own copy of that game. a game two people sent (teammates or opponents both
+    running the mod) is stored twice and the later copy gets duplicate_of; for everyone's games only the first copy
+    counts, but each person's own games / record need their own copy (their result, their side). this keeps exactly
+    one copy per submitter per real game (their first, if they somehow sent it twice)
+    """
+    return (f"NOT EXISTS (SELECT 1 FROM game o WHERE o.submitted_by = {alias}.submitted_by AND o.rowid < {alias}.rowid "
+            f"AND (o.id = COALESCE({alias}.duplicate_of, {alias}.id) OR o.duplicate_of = COALESCE({alias}.duplicate_of, {alias}.id)))")
 FINALS_TOLERANCE = 25  # same defaults as the mod's Denicker
 BEDS_TOLERANCE = 15
 
@@ -458,6 +469,7 @@ def home():
 
     return render_template("index.html", players=players, total_players=len(players), recent_players=recent_players,
                            tag_counts=tag_counts, tag_types=TAG_TYPES, is_admin=is_admin(g.user),
+                           account_names=account_mc_names(db()),  # searching any of someone's names finds their tags
                            has_api_key=has_api_key(g.user), active_page="blacklist")
 
 
@@ -600,6 +612,90 @@ def save_stat_keys():
     db().commit()
     keys = user_stat_keys(g.user)
     return jsonify({"success": True, "hypixel": key_hint(keys["hypixel"]), "urchin": key_hint(keys["urchin"])}), 200
+
+# ---------------------------------------------------------------- admin page
+
+@app.context_processor
+def nav_admin():
+    """the sidebar shows the Admin link to admins only"""
+    username = session.get("username")
+    return {"nav_is_admin": bool(username) and is_admin(username)}
+
+
+def admin_users() -> list[dict]:
+    """every website account with its minecraft names, games, tags and keys, for the admin page"""
+    con = db()
+    users = {r["username"]: {
+        "username": r["username"], "admin": bool(r["admin"]), "api_key": r["api_key"] is not None,
+        "hypixel_key": r["hypixel_key"] is not None, "urchin_key": r["urchin_key"] is not None,
+        "names": {}, "games": 0, "wins": 0, "losses": 0, "last_game": None, "tags": 0, "last_tag": None,
+    } for r in con.execute("SELECT username, admin, api_key, hypixel_key, urchin_key FROM user")}
+
+    def name_seen(user, name, at, kind):
+        u = users.get(user)
+        if u is None or not name:
+            return
+        n = u["names"].setdefault(name.lower(), {"name": name, "games": 0, "tags": 0, "last": None})
+        n[kind] += 1
+        if at and (n["last"] is None or at > n["last"]):
+            n["last"], n["name"] = at, name  # latest capitalisation
+
+    for r in con.execute(f"SELECT submitted_by, submitter_name, timestamp, result FROM game g WHERE {own_copy()}"):
+        u = users.get(r["submitted_by"])
+        if u is None:
+            continue
+        u["games"] += 1
+        u["wins"] += r["result"] == "WIN"
+        u["losses"] += r["result"] == "LOSS"
+        u["last_game"] = max(filter(None, (u["last_game"], r["timestamp"])), default=None)
+        name_seen(r["submitted_by"], r["submitter_name"], r["timestamp"], "games")
+    for r in con.execute("SELECT added_by, added_by_name, timestamp FROM player"):
+        u = users.get(r["added_by"])
+        if u is None:
+            continue
+        u["tags"] += 1
+        u["last_tag"] = max(filter(None, (u["last_tag"], r["timestamp"])), default=None)
+        name_seen(r["added_by"], r["added_by_name"], r["timestamp"], "tags")
+
+    out = []
+    for u in users.values():
+        u["names"] = sorted(u["names"].values(), key=lambda n: n["last"] or "", reverse=True)
+        u["last_active"] = max(filter(None, (u["last_game"], u["last_tag"])), default=None)
+        out.append(u)
+    out.sort(key=lambda u: (not u["admin"], -(u["games"] + u["tags"]), u["username"].lower()))
+    return out
+
+
+@app.route("/admin", methods=["GET"])
+@login_required
+def admin_page():
+    if not is_admin(g.user):
+        return redirect(url_for("home"))
+    return render_template("admin.html", active_page="admin", has_api_key=has_api_key(g.user), users=admin_users())
+
+
+@app.route("/admin/set-admin", methods=["POST"])
+@login_required
+def set_admin():
+    """body {"username", "admin": bool}: website admins only. admins can't remove their own admin rights"""
+    if not is_admin(g.user):
+        return fail("You are not an admin", 403)
+    data = json_body() or {}
+    username, make = str(data.get("username") or "").strip(), as_bool(data.get("admin"))
+    if make is None:
+        return fail("admin must be true or false")
+    row = db().execute("SELECT username, admin FROM user WHERE username = ?", (username,)).fetchone()
+    if row is None:
+        return fail("no account with that name", 404)
+    if not make and row["username"] == g.user:
+        return fail("you can't remove your own admin rights, ask another admin")
+    if not make and row["admin"] and db().execute("SELECT COUNT(*) FROM user WHERE admin = 1").fetchone()[0] <= 1:
+        return fail("that's the last admin")
+    db().execute("UPDATE user SET admin = ? WHERE username = ?", (int(make), row["username"]))
+    db().commit()
+    print(f"[admin] {g.user} {'made' if make else 'removed'} {row['username']} {'an admin' if make else 'as admin'}")
+    return jsonify({"success": True, "username": row["username"], "admin": make}), 200
+
 
 @app.route("/whitelist_user", methods=["POST"])
 @api_auth_required
@@ -1372,7 +1468,7 @@ def player_versus(con, who: str, key: str) -> list[dict]:
         FROM game_player gp
         JOIN game g ON g.id = gp.game
         JOIN game_player s ON s.game = g.id AND s.self = 1
-        WHERE {who} AND gp.self = 0 AND g.duplicate_of IS NULL
+        WHERE {who} AND gp.self = 0 AND {own_copy()}
         ORDER BY g.timestamp DESC
     """, (key,)).fetchall()
     keys = ("games", "teammate", "opponent", "unknown", "team_wins", "team_losses", "mate_finals", "mate_final_deaths",
@@ -1420,7 +1516,7 @@ def player_versus(con, who: str, key: str) -> list[dict]:
             v["they_broke_your_bed"] += 1
 
     usual = {u: (w * 100.0 / n if n else None) for u, w, n in con.execute(
-        "SELECT submitted_by, SUM(result = 'WIN'), COUNT(*) FROM game WHERE duplicate_of IS NULL AND player_count > 1 "
+        f"SELECT submitted_by, SUM(result = 'WIN'), COUNT(*) FROM game g WHERE {own_copy()} AND player_count > 1 "
         "GROUP BY submitted_by")}
     result = []
     for v in sorted(out.values(), key=lambda x: -x["games"]):
@@ -1455,7 +1551,9 @@ def player_info(user: str, uuid: str | None) -> dict:
         WHERE {who} AND g.duplicate_of IS NULL
         ORDER BY g.timestamp DESC LIMIT 100
     """, (key,))]
+    senders = game_submitters(con, [r["id"] for r in games_rows])
     for r in games_rows:
+        r["submitters"] = senders.get(r["id"], [])
         r["relation"] = "self" if r["self"] else relation(r)
         r["tags"] = json.loads(r["tags"]) if r["tags"] else []
     totals = con.execute(f"""
@@ -1783,11 +1881,94 @@ def tag_of(alias: str, column: str = "tag") -> str:
             f"(SELECT p.{column} FROM player p WHERE p.uuid IS NULL AND p.username = {alias}.username))")
 
 
+def game_submitters(con, game_ids) -> dict[str, list[dict]]:
+    """
+    everyone who sent each game (all its copies, first sender first), keyed by the ids asked for: a game two people
+    ran the mod in is one game with several submitters, each with their own result and team
+    """
+    ids = list(dict.fromkeys(i for i in game_ids if i))
+    if not ids:
+        return {}
+    marks = ",".join("?" * len(ids))
+    roots = {r[0]: r[1] for r in con.execute(f"SELECT id, COALESCE(duplicate_of, id) FROM game WHERE id IN ({marks})", ids)}
+    root_ids = list(set(roots.values()))
+    rmarks = ",".join("?" * len(root_ids))
+    by_root: dict[str, list[dict]] = {}
+    seen: set[tuple[str, str]] = set()
+    for r in con.execute(f"""
+        SELECT id, COALESCE(duplicate_of, id) AS root, submitted_by, submitter_name, result, my_team
+        FROM game WHERE id IN ({rmarks}) OR duplicate_of IN ({rmarks}) ORDER BY rowid
+    """, root_ids + root_ids):
+        if (r["root"], r["submitted_by"]) in seen:
+            continue  # the same person sent it twice: once is enough
+        seen.add((r["root"], r["submitted_by"]))
+        by_root.setdefault(r["root"], []).append({"game": r["id"], "user": r["submitted_by"], "name": r["submitter_name"],
+                                                  "result": r["result"], "team": r["my_team"]})
+    return {i: by_root.get(roots[i], []) for i in ids if i in roots}
+
+
+def account_mc_names(con, account: str | None = None) -> dict[str, list[str]]:
+    """website account -> the minecraft names it has sent games or tags as (through its api key), newest first"""
+    rows = con.execute(f"""
+        SELECT who, name, MAX(at) AS last FROM (
+            SELECT submitted_by AS who, submitter_name AS name, timestamp AS at FROM game WHERE submitter_name IS NOT NULL
+            UNION ALL
+            SELECT added_by, added_by_name, timestamp FROM player WHERE added_by_name IS NOT NULL
+        ) {"WHERE who = ?" if account else ""} GROUP BY who, lower(name) ORDER BY last DESC
+    """, (account,) if account else ()).fetchall()
+    out: dict[str, list[str]] = {}
+    for r in rows:
+        if r["who"]:
+            out.setdefault(r["who"], []).append(r["name"])
+    return out
+
+
+def person_for(con, name) -> str | None:
+    """
+    the website account a name belongs to: the account itself, or any minecraft name it has submitted games or tags
+    as. None when nobody on the site goes by it
+    """
+    name = str(name or "").strip()
+    if not 1 <= len(name) <= 32:
+        return None
+    row = con.execute("SELECT username FROM user WHERE username = ? COLLATE NOCASE", (name,)).fetchone()
+    if row:
+        return row[0]
+    row = con.execute("""
+        SELECT who FROM (
+            SELECT submitted_by AS who FROM game WHERE submitter_name = ? COLLATE NOCASE
+            UNION ALL
+            SELECT added_by FROM player WHERE added_by_name = ? COLLATE NOCASE
+        ) JOIN user u ON u.username = who GROUP BY who ORDER BY COUNT(*) DESC LIMIT 1
+    """, (name, name)).fetchone()
+    return row[0] if row else None
+
+
+def with_person(args) -> dict:
+    """
+    searching for someone on the site (their account or any of their minecraft names) means their games, from all
+    their minecraft accounts: q becomes the submitter filter. the submitter filter takes a minecraft name the same way
+    """
+    args = dict(args or {})
+    con = db()
+    if args.get("submitter"):
+        args["submitter"] = person_for(con, args["submitter"]) or args["submitter"]
+    elif args.get("q") and not args.get("player"):
+        account = person_for(con, args["q"])
+        if account:
+            args["person_query"] = args.pop("q")
+            args["submitter"] = account
+    return args
+
+
 def game_filters(args) -> tuple[str, list]:
     """WHERE clause (on game g) for the filters shared by /games/search, /summary, /breakdown, /trend and /players"""
+    args = with_person(args)
     where, params = [], []
     if not as_bool(args.get("include_duplicates")):
-        where.append("g.duplicate_of IS NULL")
+        # one person's games: their own copy of each (a game a teammate sent first still counts for them);
+        # everyone's: each real game once
+        where.append(own_copy() if args.get("submitter") else "g.duplicate_of IS NULL")
     if as_bool(args.get("complete_only")):
         where.append("g.player_count > 1")
     for field, column in (("mode", "g.mode_name"), ("map", "g.map"), ("submitter", "g.submitted_by"),
@@ -1889,6 +2070,9 @@ def search_games():
     rows = con.execute(f"{GAME_LIST_SQL} {where} ORDER BY {sort} {order}, g.timestamp DESC LIMIT ? OFFSET ?",
                        params + [limit, (page - 1) * limit]).fetchall()
     games_out = [dict(r) for r in rows]
+    senders = game_submitters(con, [x["id"] for x in games_out])
+    for x in games_out:
+        x["submitters"] = senders.get(x["id"], [])
 
     # with a player filter, include that player's line for each game
     player = (args.get("player") or "").strip()
@@ -1905,7 +2089,14 @@ def search_games():
         for x in games_out:
             x["player"] = lines.get(x["id"])
 
-    return jsonify({"success": True, "games": games_out, "total": total, "page": page, "limit": limit}), 200
+    # searched for someone on the site: say whose games these are and which minecraft accounts they came from
+    person = None
+    resolved = with_person(args)
+    if resolved.get("person_query"):
+        account = resolved["submitter"]
+        person = {"user": account, "query": resolved["person_query"], "names": account_mc_names(con, account).get(account, [])}
+    return jsonify({"success": True, "games": games_out, "total": total, "page": page, "limit": limit,
+                    "person": person}), 200
 
 
 @app.route("/games/query", methods=["POST"])
@@ -1938,7 +2129,20 @@ def query_game():
         game["players"].append(p)
     attach_mains(game["players"])
     game["duplicates"] = [r[0] for r in con.execute("SELECT id FROM game WHERE duplicate_of = ?", (game_id,))]
+    game["submitters"] = game_submitters(con, [game_id]).get(game_id, [])
     return jsonify(game), 200
+
+
+@app.route("/games/person", methods=["POST"])
+@api_auth_required
+def game_person():
+    """body {"q"}: the website user that name is (their account or one of their minecraft names) and all the
+    minecraft names they've sent games / tags as, or null"""
+    con = db()
+    account = person_for(con, (json_body() or {}).get("q"))
+    if not account:
+        return jsonify({"success": True, "person": None}), 200
+    return jsonify({"success": True, "person": {"user": account, "names": account_mc_names(con, account).get(account, [])}}), 200
 
 
 @app.route("/games/filters", methods=["POST"])
@@ -2100,6 +2304,7 @@ GROUPS = {
 
 
 def subject_label(args: dict) -> str:
+    args = with_person(args)
     player = (args.get("player") or "").strip()
     if player:
         if is_uuid(player):  # show their name, not the uuid the page filtered by

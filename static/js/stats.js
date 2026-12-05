@@ -211,6 +211,13 @@ function statsNote(info, onRefreshed) {
 }
 
 // "(MainName)" after an alt's or a denicked nick's name; null when the main isn't known
+/** Everyone who sent a game ("test (TestMain), zach (ZachPlays)"): a game two people ran the mod in has both. */
+function submittersText(game) {
+    const list = game.submitters || [];
+    if (list.length > 1) return list.map(s => whoText(s.user, s.name)).join(", ");
+    return game.submitted_by ? whoText(game.submitted_by, game.submitter_name) : "-";
+}
+
 /** "website account (minecraft name)" for who added a tag or submitted a game; the name alone when they match. */
 function whoText(account, mcName) {
     if (!account) return mcName || "?";

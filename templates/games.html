@@ -61,7 +61,7 @@
                 </div>
                 <div class="filters-bottom">
                     <label class="filter-field filter-search-field" title="Matches maps, modes, servers, users and players"><span class="filter-label">Search</span>
-                        <input type="search" name="q" class="form-control filter-search" placeholder="Map, mode, server, player..." aria-label="Search">
+                        <input type="search" name="q" class="form-control filter-search" placeholder="Map, mode, server, player or user..." aria-label="Search">
                     </label>
                     <label class="filter-field filter-player-field" title="Show one player's games and stats"><span class="filter-label">Player</span>
                         <input type="search" name="player" class="form-control filter-player" placeholder="Name or uuid" aria-label="Player">
@@ -87,6 +87,7 @@
                 <div class="section-title" id="subjectTitle">Everyone's games</div>
                 <div class="hint" id="subjectRange"></div>
             </div>
+            <div class="person-note" id="personNote" hidden></div>
             <div class="summary-grid" id="summary"></div>
             <div class="summary-note" id="summaryNote"></div>
 
@@ -446,7 +447,48 @@
             return "Everyone's games";
         }
 
-        const isEveryone = () => { const f = filterValues(); return !f.submitter && !f.player; };
+        const isEveryone = () => { const f = filterValues(); return !f.submitter && !f.player && !person; };
+
+        // ---------------------------------------------------------------- searching for someone on the site
+
+        // the search box holding a website user's account or one of their minecraft names: the page shows their games
+        // from all their minecraft accounts (the server reads q the same way)
+        let person = null;
+        const personCache = new Map();
+        async function resolvePerson() {
+            const f = filterValues();
+            const q = (f.q || "").trim();
+            if (!q || f.submitter || f.player || !/^[A-Za-z0-9_]{1,32}$/.test(q)) return null;
+            const key = q.toLowerCase();
+            if (!personCache.has(key)) personCache.set(key, (await api("/games/person", { json: { q } })).person);
+            return personCache.get(key);
+        }
+
+        function showPersonNote() {
+            const note = document.getElementById("personNote");
+            note.hidden = !person;
+            note.innerHTML = "";
+            if (!person) return;
+            const q = filterValues().q.trim();
+            const names = person.names.length ? person.names : [q];
+            note.append(el("b", "", person.user), " on this site. Showing every game they sent, from ",
+                        names.length === 1 ? "their Minecraft account " : `their ${names.length} Minecraft accounts: `);
+            names.forEach((name, i) => {
+                if (i) note.append(i === names.length - 1 ? " and " : ", ");
+                note.appendChild(el("b", "", name));
+            });
+            note.append(". ");
+            const instead = el("a", "player-link", `Every game ${q} was in instead`);
+            instead.href = "#";
+            instead.onclick = e => {
+                e.preventDefault();
+                filtersForm.elements.q.value = "";
+                filtersForm.elements.player.value = q;
+                state.page = 1;
+                refresh();
+            };
+            note.appendChild(instead);
+        }
         const pctOf = (part, whole) => whole ? `${Math.round(100 * part / whole)}%` : "-";
 
         // stats about the games themselves, for everyone's games (no one person's FKDR etc.)
@@ -625,8 +667,8 @@
                     cell(line ? `${line.final_kills}` : (game.self_final_kills ?? "-"), "num"),
                     cell(game.player_count, "num"), cell(flagged, "num"), cell(game.tagged_count ? n(game.tagged_count) : "-", "num"),
                     cell(durationText(game.duration), "num"),
-                    game.submitted_by ? whoText(game.submitted_by, game.submitter_name) : "-",
-                ], "clickable" + (game.duplicate_of ? " duplicate" : ""));
+                    submittersText(game),
+                ], "clickable" + (game.duplicate_of && !filterValues().submitter && !person ? " duplicate" : ""));  // in someone's own games their copy counts
                 tr.onclick = () => openGame(game.id);
                 body.appendChild(tr);
             });
@@ -822,6 +864,9 @@
             markFilters();
             saveToUrl();
             try {
+                person = await resolvePerson();
+                if (token !== refreshToken) return;
+                showPersonNote();
                 await Promise.all([loadSummary(), loadPlayerCard(), TAB_LOADERS[state.tab]()]);
             } catch (error) {
                 if (token === refreshToken) showError(error);

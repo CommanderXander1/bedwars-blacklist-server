@@ -1,0 +1,198 @@
+{% extends "base.html" %}
+
+{% block title %}Admin - Anti Sniper{% endblock %}
+
+{% block content %}
+        <div class="content">
+
+            <h1 class="page-title">Admin</h1>
+
+            <div class="stats">
+                <div class="stat-card">
+                    <div class="stat-label">Accounts</div>
+                    <div class="stat-value">{{ users|length }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Admins</div>
+                    <div class="stat-value">{{ users|selectattr('admin')|list|length }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Games submitted</div>
+                    <div class="stat-value">{{ users|sum(attribute='games') }}</div>
+                </div>
+                <div class="stat-card">
+                    <div class="stat-label">Tags added</div>
+                    <div class="stat-value">{{ users|sum(attribute='tags') }}</div>
+                </div>
+            </div>
+
+            <section class="section">
+                <div class="section-header">
+                    <div class="section-title" id="usersTitle">Users</div>
+                </div>
+
+                <div class="search-container">
+                    <input type="search" id="userSearch" class="search-input" autocomplete="off"
+                           placeholder="Search accounts or Minecraft names..." aria-label="Search users">
+                </div>
+
+                <div id="adminMessage" class="message admin-message"></div>
+
+                <div class="table-wrapper">
+                    <table class="admin-table">
+                        <thead>
+                            <tr>
+                                <th>Account</th>
+                                <th>Minecraft names</th>
+                                <th class="num">Games</th>
+                                <th class="num">Tags</th>
+                                <th>Last active</th>
+                                <th>Keys</th>
+                                <th></th>
+                            </tr>
+                        </thead>
+                        <tbody>
+                        {% for u in users %}
+                            <tr class="user-row" data-search="{{ ([u.username] + u.names|map(attribute='name')|list)|join(' ')|lower }}">
+                                <td>
+                                    <div class="player-cell">
+                                        <img class="player-head"
+                                             src="https://api.mcheads.org/head/{{ ((u.names[0].name if u.names else u.username))|urlencode }}/32"
+                                             onerror="this.onerror=null; this.src=document.body.dataset.defaultHead;"
+                                             alt="" loading="lazy">
+                                        <span class="player-name">{{ u.username }}</span>
+                                        {% if u.admin %}<span class="mini-badge admin-badge">ADMIN</span>{% endif %}
+                                        {% if u.username == session.get('username') %}<span class="mini-badge">YOU</span>{% endif %}
+                                    </div>
+                                </td>
+                                <td class="names-cell">
+                                    {% for n in u.names %}
+                                        <a class="player-link mc-name" href="#" data-name="{{ n.name }}"
+                                           title="{{ n.games }} game{{ '' if n.games == 1 else 's' }}, {{ n.tags }} tag{{ '' if n.tags == 1 else 's' }} under this name">{{ n.name }}</a>{% if not loop.last %}, {% endif %}
+                                    {% else %}
+                                        <span class="faint">none sent yet</span>
+                                    {% endfor %}
+                                </td>
+                                <td class="num">
+                                    {% if u.games %}
+                                        <a class="player-link" href="{{ url_for('games') }}?submitter={{ u.username|urlencode }}"
+                                           title="Open their games">{{ u.games }}</a>
+                                        <div class="faint small">{{ u.wins }}W {{ u.losses }}L</div>
+                                    {% else %}<span class="faint">0</span>{% endif %}
+                                </td>
+                                <td class="num">
+                                    {% if u.tags %}
+                                        <a class="player-link" href="{{ url_for('home') }}?q={{ u.username|urlencode }}"
+                                           title="Show the blacklist filtered to them">{{ u.tags }}</a>
+                                    {% else %}<span class="faint">0</span>{% endif %}
+                                </td>
+                                <td class="local-time" data-time="{{ u.last_active or '' }}"></td>
+                                <td class="keys-cell">
+                                    <span class="key-dot {{ 'on' if u.api_key }}" title="API key for the mod: {{ 'yes' if u.api_key else 'no' }}">Mod</span>
+                                    <span class="key-dot {{ 'on' if u.hypixel_key }}" title="Hypixel key: {{ 'yes' if u.hypixel_key else 'no' }}">Hypixel</span>
+                                    <span class="key-dot {{ 'on' if u.urchin_key }}" title="Urchin key: {{ 'yes' if u.urchin_key else 'no' }}">Urchin</span>
+                                </td>
+                                <td class="row-actions">
+                                    {% if not u.admin %}
+                                        <button class="btn btn-gray btn-small" data-action="make-admin" data-user="{{ u.username }}">Make admin</button>
+                                    {% elif u.username != session.get('username') %}
+                                        <button class="btn btn-gray btn-small" data-action="remove-admin" data-user="{{ u.username }}">Remove admin</button>
+                                    {% endif %}
+                                </td>
+                            </tr>
+                        {% else %}
+                            <tr><td colspan="7" class="empty-state">No accounts.</td></tr>
+                        {% endfor %}
+                        </tbody>
+                    </table>
+                </div>
+            </section>
+        </div>
+{% endblock %}
+
+{% block modals %}
+    <div class="modal" id="adminConfirmModal">
+        <div class="modal-box confirm-box">
+            <div class="modal-header">
+                <h2 id="adminConfirmTitle">Make an admin?</h2>
+                <button class="close-btn" onclick="closeModal('adminConfirmModal')" aria-label="Close">&times;</button>
+            </div>
+            <div class="modal-body">
+                <div class="warning-box" id="adminConfirmText"></div>
+                <div class="modal-footer">
+                    <button type="button" class="btn btn-gray" onclick="closeModal('adminConfirmModal')">Cancel</button>
+                    <button type="button" class="btn btn-red" id="adminConfirmButton">Make admin</button>
+                </div>
+            </div>
+        </div>
+    </div>
+
+    {% include "_player_modals.html" %}
+{% endblock %}
+
+{% block scripts %}
+        document.querySelectorAll(".local-time").forEach(td => {
+            td.textContent = td.dataset.time ? localTime(td.dataset.time) : "-";
+        });
+
+        // clicking a minecraft name opens the same player window as the other pages
+        document.querySelectorAll(".mc-name").forEach(a => a.addEventListener("click", event => {
+            event.preventDefault();
+            openPlayer(a.dataset.name, null, false);
+        }));
+
+        // SEARCH
+
+        const rows = Array.from(document.querySelectorAll(".user-row"));
+        document.getElementById("userSearch").addEventListener("input", event => {
+            const q = event.target.value.trim().toLowerCase();
+            let shown = 0;
+            rows.forEach(row => {
+                row.hidden = !row.dataset.search.includes(q);
+                if (!row.hidden) shown++;
+            });
+            document.getElementById("usersTitle").textContent = shown === rows.length ? "Users" : `Users (${shown} of ${rows.length})`;
+        });
+
+        // MAKE / REMOVE ADMIN, after a warning
+
+        const confirmText = document.getElementById("adminConfirmText");
+        const confirmButton = document.getElementById("adminConfirmButton");
+        let pending = null;
+
+        function warn(user, make) {
+            pending = { user, make };
+            document.getElementById("adminConfirmTitle").textContent = make ? `Make ${user} an admin?` : `Remove ${user} as admin?`;
+            confirmText.innerHTML = "";
+            const lead = el("p", "", make
+                ? `${user} will get full control of the site, the same as you:`
+                : `${user} will go back to a normal account. They will no longer be able to:`);
+            const list = el("ul");
+            ["remove anyone's blacklist tags, not just their own",
+             "upload mod versions that every user is told to download, and delete old ones",
+             "make other people admins, and remove other admins (including you)",
+             "see this page: every account, their Minecraft names and activity"].forEach(t => list.appendChild(el("li", "", t)));
+            confirmText.append(lead, list);
+            if (make) confirmText.appendChild(el("p", "warning-strong", "Only do this for someone you fully trust. Another admin can undo it, but not before they've had that access."));
+            confirmButton.textContent = make ? `Make ${user} an admin` : `Remove admin`;
+            confirmButton.className = make ? "btn btn-red" : "btn btn-blue";
+            openModal("adminConfirmModal");
+        }
+
+        document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () =>
+            warn(button.dataset.user, button.dataset.action === "make-admin")));
+
+        confirmButton.addEventListener("click", async () => {
+            if (!pending) return;
+            confirmButton.disabled = true;
+            try {
+                await api("{{ url_for('set_admin') }}", { json: { username: pending.user, admin: pending.make } });
+                window.location.reload();
+            } catch (error) {
+                closeModal("adminConfirmModal");
+                showMessage("adminMessage", error.message, "error");
+            } finally {
+                confirmButton.disabled = false;
+            }
+        });
+{% endblock %}
