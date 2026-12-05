@@ -314,6 +314,10 @@ function renderGame(game) {
         d.appendChild(el("b", "", value));
         meta.appendChild(d);
     };
+    if (game.private) {
+        metaItem("Private game", "yes");
+        meta.lastChild.title = "A private game: hidden from game lists and stats unless \"Private games\" is on";
+    }
     metaItem("Started", localTime(game.started_at, true));
     metaItem("Length", durationText(game.duration));
     const senders = game.submitters || [];
@@ -573,11 +577,14 @@ function renderGameEditor(game) {
         result: select(game.result || "UNKNOWN", [["WIN", "Win"], ["LOSS", "Loss"], ["UNKNOWN", "Unknown"]]),
         map: input(game.map), mode_name: input(game.mode_name),
         my_team: input(game.my_team), winning_team: input(game.winning_team),
+        private: select(game.private ? "1" : "0", [["0", "No"], ["1", "Yes: hide it"]]),
     };
+    gameFields.private.title = "A private game: hidden from game lists and stats unless "
+        + "\"Private games\" is on. Changes every copy of the game";
     const grid = el("div", "game-edit-fields");
     gameFields.submitted_by.title = "The website account this copy of the game belongs to";
     [["Sent by (account)", "submitted_by"], ["Result (for the sender)", "result"], ["Map", "map"], ["Mode", "mode_name"], ["Sender's team", "my_team"],
-     ["Winning team", "winning_team"]].forEach(([label, key]) => {
+     ["Winning team", "winning_team"], ["Private game", "private"]].forEach(([label, key]) => {
         const l = el("label", "game-edit-field", label);
         l.appendChild(gameFields[key]);
         grid.appendChild(l);
@@ -648,7 +655,8 @@ function renderGameEditor(game) {
         // only what changed is sent
         const gameChanges = {};
         Object.entries(gameFields).forEach(([k, i]) => {
-            if (i.value.trim() !== String(game[k] ?? (k === "result" ? "UNKNOWN" : ""))) gameChanges[k] = i.value.trim();
+            const was = k === "private" ? (game.private ? "1" : "0") : String(game[k] ?? (k === "result" ? "UNKNOWN" : ""));
+            if (i.value.trim() !== was) gameChanges[k] = k === "private" ? i.value === "1" : i.value.trim();
         });
         const players = [];
         let bad = null;

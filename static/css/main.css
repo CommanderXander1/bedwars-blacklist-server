@@ -2188,6 +2188,12 @@ code {
     border-color: rgba(255, 183, 77, 0.55);
 }
 
+/* a private game ("[P]"), shown only with the Private games toggle */
+.mini-badge.private-badge {
+    color: #e08cff;
+    border-color: rgba(224, 140, 255, 0.55);
+}
+
 .conflict-box {
     margin: 12px 0;
     background: rgba(255, 183, 77, 0.07);

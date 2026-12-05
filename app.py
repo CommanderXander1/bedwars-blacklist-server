@@ -1691,7 +1691,7 @@ def player_versus(con, who: str, key: str) -> list[dict]:
         FROM game_player gp
         JOIN game g ON g.id = gp.game
         JOIN game_player s ON s.game = g.id AND s.self = 1
-        WHERE {who} AND gp.self = 0 AND {own_copy()}
+        WHERE {who} AND gp.self = 0 AND {own_copy()} AND g.private = 0
         ORDER BY g.timestamp DESC
     """, (key,)).fetchall()
     keys = ("games", "teammate", "opponent", "unknown", "team_wins", "team_losses", "mate_finals", "mate_final_deaths",
@@ -1739,7 +1739,7 @@ def player_versus(con, who: str, key: str) -> list[dict]:
             v["they_broke_your_bed"] += 1
 
     usual = {u: (w * 100.0 / n if n else None) for u, w, n in con.execute(
-        f"SELECT submitted_by, SUM(result = 'WIN'), COUNT(*) FROM game g WHERE {own_copy()} AND player_count > 1 "
+        f"SELECT submitted_by, SUM(result = 'WIN'), COUNT(*) FROM game g WHERE {own_copy()} AND player_count > 1 AND private = 0 "
         "GROUP BY submitted_by")}
     result = []
     for v in sorted(out.values(), key=lambda x: -x["games"]):
@@ -1771,7 +1771,7 @@ def player_info(user: str, uuid: str | None) -> dict:
                g.player_count, gp.username, gp.team, gp.nick, gp.star, gp.fkdr, gp.final_kills, gp.final_deaths,
                gp.kills, gp.deaths, gp.beds_broken, gp.bed_lost, gp.won, gp.self, gp.tags, gp.times_met_before
         FROM game_player gp JOIN game g ON g.id = gp.game
-        WHERE {who} AND g.duplicate_of IS NULL
+        WHERE {who} AND g.duplicate_of IS NULL AND g.private = 0
         ORDER BY g.timestamp DESC LIMIT 100
     """, (key,))]
     senders = game_submitters(con, [r["id"] for r in games_rows])
@@ -1785,7 +1785,7 @@ def player_info(user: str, uuid: str | None) -> dict:
                SUM(gp.kills) AS kills, SUM(gp.deaths) AS deaths, SUM(gp.beds_broken) AS beds_broken,
                MIN(g.timestamp) AS first_seen, MAX(g.timestamp) AS last_seen
         FROM game_player gp JOIN game g ON g.id = gp.game
-        WHERE {who} AND g.duplicate_of IS NULL
+        WHERE {who} AND g.duplicate_of IS NULL AND g.private = 0
     """, (key,)).fetchone()
     versus = player_versus(con, who, key)
     skins = [dict(r) for r in con.execute(
@@ -2086,6 +2086,8 @@ def parse_game(data) -> tuple[dict | None, object]:
             "submitter_uuid": clean_uuid(self_entry.get("uuid")) if self_entry else None,
             "data": json.dumps({"events": events, **({"missed": missed} if missed else {})}),
             "repeats_removed": len(repeats) or None, "partial": int(partial),
+            # the mod says it was a private game: kept, but hidden and left out of stats
+            "private": int(bool(as_bool(first(data, "privateGame", "private")))),
         },
     }, None
 
@@ -2135,6 +2137,16 @@ def store_game_players(cur, game_id: str, players: list, stats_at: str, duplicat
             record_stats(cur, uuid, name, stats, stats_at, f"game:{game_id}")
 
 
+def sync_private(con, game_id: str) -> None:
+    """a game is private for everyone when any copy of it is (one sender's mod sent privateGame). doesn't commit"""
+    row = con.execute("SELECT COALESCE(duplicate_of, id) FROM game WHERE id = ?", (game_id,)).fetchone()
+    if row is None:
+        return
+    root = row[0]
+    if con.execute("SELECT 1 FROM game WHERE (id = ? OR duplicate_of = ?) AND private = 1", (root, root)).fetchone():
+        con.execute("UPDATE game SET private = 1 WHERE (id = ? OR duplicate_of = ?) AND private = 0", (root, root))
+
+
 @app.route("/games/add", methods=["POST"])
 @api_auth_required
 def add_game():
@@ -2160,6 +2172,7 @@ def add_game():
         cur.execute(f"INSERT INTO game ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
         store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of)
         undo_repeats(con, game_id, game["repeats"])
+        sync_private(con, game_id)
         if duplicate_of is not None:
             refresh_conflicts(con, duplicate_of)
         con.commit()
@@ -2200,8 +2213,8 @@ def update_game():
         duplicate_of = find_same_game(con, cols["server"], cols["started_at"], cols["map"],
                                       [p.get("name") or p.get("username") for p in game["players"]], g.user,
                                       exclude=game_id)
-    # the mod's numbers replace whatever was filled in or edited on the old record
-    fields = {**cols, "duplicate_of": duplicate_of, "filled_lines": None, "filled_from": None, "conflicts": None,
+    # the mod's numbers replace whatever was filled in or edited on the old record (a game marked private stays so)
+    fields = {**cols, "private": cols["private"] or con.execute("SELECT private FROM game WHERE id = ?", (game_id,)).fetchone()[0], "duplicate_of": duplicate_of, "filled_lines": None, "filled_from": None, "conflicts": None,
               "edited_by": None, "edited_at": None}
     cur = con.cursor()
     try:
@@ -2209,6 +2222,7 @@ def update_game():
         cur.execute("DELETE FROM game_player WHERE game = ?", (game_id,))
         store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of, seen)
         undo_repeats(con, game_id, game["repeats"])
+        sync_private(con, game_id)
         refresh_conflicts(con, game_id)
         con.commit()
     except sqlite3.Error as e:
@@ -2582,6 +2596,9 @@ def edit_game():
         if error:
             return error
         game_set["submitted_by"] = owner
+    private = None
+    if "private" in fields:  # the whole game, every copy
+        private = int(bool(as_bool(fields["private"])))
     if "result" in fields:
         result = str(fields["result"] or "UNKNOWN").upper()
         if result not in GAME_RESULTS:
@@ -2624,12 +2641,16 @@ def edit_game():
             game_set["player_count"] = con.execute("SELECT COUNT(*) FROM game_player WHERE game = ?", (game_id,)).fetchone()[0]
         game_set["edited_by"], game_set["edited_at"] = g.user, now_sql()
         con.execute(f"UPDATE game SET {', '.join(f'{k} = ?' for k in game_set)} WHERE id = ?", [*game_set.values(), game_id])
+        if private is not None:
+            root = con.execute("SELECT COALESCE(duplicate_of, id) FROM game WHERE id = ?", (game_id,)).fetchone()[0]
+            con.execute("UPDATE game SET private = ? WHERE id = ? OR duplicate_of = ?", (private, root, root))
         refresh_conflicts(con, game_id)
         con.commit()
     except sqlite3.Error as e:
         con.rollback()
         return fail(f"could not save the game: {e}", 500)
     admin_log(f"edited game {game_id}: {len(player_sets)} players changed, {len(removed)} removed"
+              + ("" if private is None else f", {'private' if private else 'not private'}")
               + (f", game fields {', '.join(k for k in game_set if k not in ('edited_by', 'edited_at', 'player_count'))}" if len(game_set) > 2 else ""))
     return query_game()
 
@@ -2822,6 +2843,8 @@ def game_filters(args) -> tuple[str, list]:
         where.append(own_copy() if args.get("submitter") else "g.duplicate_of IS NULL")
     if as_bool(args.get("complete_only")):
         where.append("g.player_count > 1")
+    if not as_bool(args.get("private")):  # private games only show when asked for
+        where.append("g.private = 0")
     if as_bool(args.get("conflicts")):  # several people sent it and their copies disagree
         where.append("(SELECT r.conflicts FROM game r WHERE r.id = COALESCE(g.duplicate_of, g.id)) > 0")
     for field, column in (("mode", "g.mode_name"), ("map", "g.map"), ("submitter", "g.submitted_by"),
@@ -2890,7 +2913,7 @@ GAME_SORTS = {
 GAME_LIST_SQL = f"""
     SELECT g.id, g.timestamp, g.started_at, g.ended_at, g.duration, g.server, g.mode, g.mode_name, g.map, g.result,
            g.end_reason, g.my_team, g.winning_team, g.player_count, g.submitted_by, g.submitter_name,
-           g.duplicate_of, g.replay_command,
+           g.duplicate_of, g.replay_command, g.private,
            me.final_kills AS self_final_kills, me.final_deaths AS self_final_deaths, me.kills AS self_kills,
            me.deaths AS self_deaths, me.beds_broken AS self_beds, me.bed_lost AS self_bed_lost,
            (SELECT r.conflicts FROM game r WHERE r.id = COALESCE(g.duplicate_of, g.id)) AS copy_conflicts,
@@ -3698,6 +3721,9 @@ def init_db(path: str = DB_PATH) -> None:
     for col, kind in (("filled_lines", "INTEGER"), ("filled_from", "TEXT")):  # lines copied in from another copy
         if col not in columns(con, "game"):
             con.execute(f"ALTER TABLE game ADD COLUMN {col} {kind}")
+    if "private" not in columns(con, "game"):
+        # a private game (the mod sent privateGame): hidden from game lists and stats unless asked for
+        con.execute("ALTER TABLE game ADD COLUMN private BOOLEAN NOT NULL DEFAULT 0")
     if "partial" not in columns(con, "game"):
         # the sender says they missed part of the game (disconnected and came back): fewer lines are expected
         con.execute("ALTER TABLE game ADD COLUMN partial BOOLEAN NOT NULL DEFAULT 0")

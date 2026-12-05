@@ -70,6 +70,7 @@
                         <label class="switch"><input type="checkbox" name="flagged" value="1"><span>Blacklisted player in game</span></label>
                         <label class="switch"><input type="checkbox" name="include_duplicates" value="1"><span>Include duplicates</span></label>
                         <label class="switch" title="Games several people sent whose copies disagree (finals, beds, teams, who won...)"><input type="checkbox" name="conflicts" value="1"><span>Copies disagree</span></label>
+                        <label class="switch" title="Also show private games, which are left out of games and stats otherwise"><input type="checkbox" name="private" value="1"><span>Private games</span></label>
                     </div>
                     <div class="filters-end">
                         <span class="filters-count" id="filterCount"></span>
@@ -261,7 +262,7 @@
         // the body for every api call: filters + time frame + timezone
         function requestBody(extra = {}) {
             const body = { ...filterValues(), ...frameRange(), tz: TZ, ...extra };
-            ["flagged", "include_duplicates", "conflicts"].forEach(k => { if (body[k]) body[k] = true; });
+            ["flagged", "include_duplicates", "conflicts", "private"].forEach(k => { if (body[k]) body[k] = true; });
             return body;
         }
 
@@ -877,12 +878,19 @@
         // who sent it, and a warning when several people sent it and their copies disagree
         function submittersCell(game) {
             const who = submittersText(game);
-            if (!game.copy_conflicts) return who;
+            if (!game.copy_conflicts && !game.private) return who;
             const wrap = el("span");
-            wrap.append(who, " ");
-            const badge = el("span", "mini-badge conflict-badge", "DISAGREE");
-            badge.title = `The copies of this game disagree on ${game.copy_conflicts} thing${game.copy_conflicts === 1 ? "" : "s"}: open it to see what`;
-            wrap.appendChild(badge);
+            wrap.append(who);
+            if (game.private) {
+                const badge = el("span", "mini-badge private-badge", "PRIVATE");
+                badge.title = "A private game: not counted in stats";
+                wrap.append(" ", badge);
+            }
+            if (game.copy_conflicts) {
+                const badge = el("span", "mini-badge conflict-badge", "DISAGREE");
+                badge.title = `The copies of this game disagree on ${game.copy_conflicts} thing${game.copy_conflicts === 1 ? "" : "s"}: open it to see what`;
+                wrap.append(" ", badge);
+            }
             return wrap;
         }
 
