@@ -211,10 +211,17 @@ function statsNote(info, onRefreshed) {
 }
 
 // "(MainName)" after an alt's or a denicked nick's name; null when the main isn't known
-/** Everyone who sent a game ("test (TestMain), zach (ZachPlays)"): a game two people ran the mod in has both. */
+/** Everyone who sent a game: "xander, zach" when two people ran the mod in it (their Minecraft names on hover),
+ *  "account (minecraft name)" when one did. */
 function submittersText(game) {
     const list = game.submitters || [];
-    if (list.length > 1) return list.map(s => whoText(s.user, s.name)).join(", ");
+    if (list.length > 1) {
+        const span = document.createElement("span");
+        span.className = "multi-submitters";
+        span.textContent = list.map(s => s.user || s.name || "?").join(", ");
+        span.title = "Sent by " + list.map(s => whoText(s.user, s.name)).join(", ");
+        return span;
+    }
     return game.submitted_by ? whoText(game.submitted_by, game.submitter_name) : "-";
 }
 
