@@ -337,6 +337,17 @@ function renderGame(game) {
     } else {
         metaItem("Submitted by", whoText(game.submitted_by, game.submitter_name));
     }
+    if (game.filled_lines) {
+        const from = (game.submitters || []).find(s => s.game === game.filled_from);
+        metaItem("Filled in", `${game.filled_lines} line${game.filled_lines === 1 ? "" : "s"} from ${from ? from.user + "'s copy" : "other copies"}`);
+        meta.lastChild.title = "Lines this sender's mod missed, copied from another copy of the game: the kills, finals and "
+            + "beds from time they missed (left before the end or disconnected), and killers their mod didn't recognise";
+    }
+    if (game.not_sent_by && game.not_sent_by.length) {
+        metaItem("Also on the site, didn't send it", game.not_sent_by.map(x => whoText(x.user, x.name)).join(", "));
+        meta.lastChild.title = "These players send games to the site, but not this one: their mod probably isn't sharing "
+            + "data (the Blacklist toggle, the API key, or Share Data with Server)";
+    }
     metaItem("Their team", game.my_team);
     metaItem("Server", game.server);
     metaItem("Ended", game.end_reason === "left" ? "left early" : game.end_reason);
@@ -436,7 +447,9 @@ function renderGame(game) {
         game.players.forEach(p => teamOf[p.username.toLowerCase()] = p.team);
         const who = name => mcSpan(name || "?", teamCode(teamOf[(name || "").toLowerCase()]));
         game.events.forEach(ev => {
-            const line = el("div", ev.type === "KILL" || ev.type === "DEATH" ? "event event-kill" : "event");
+            const line = el("div", (ev.type === "KILL" || ev.type === "DEATH" ? "event event-kill" : "event") + (ev.filled_from ? " event-filled" : ""));
+            if (ev.filled_from) line.title = "Filled in from another copy: this sender missed this part of the game";
+            else if (ev.killer_from) line.title = "The killer comes from another copy: this sender's mod didn't recognise them";
             const what = el("span");
             const add = (...parts) => parts.forEach(x => what.append(x));
             switch (ev.type) {
