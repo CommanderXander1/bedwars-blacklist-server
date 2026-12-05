@@ -2,10 +2,24 @@
 
 {% block title %}Admin - Anti Sniper{% endblock %}
 
+{% macro action_button(u, action, label, cls="btn-gray") -%}
+    <button class="btn {{ cls }} btn-small" data-action="{{ action }}" data-user="{{ u.username }}"
+            data-games="{{ u.games }}" data-tags="{{ u.tags }}">{{ label }}</button>
+{%- endmacro %}
+
 {% block content %}
         <div class="content">
 
             <h1 class="page-title">Admin</h1>
+            <p class="admin-intro">
+                {% if me_super %}
+                    You're the super admin: you can manage every account, including other admins.
+                {% else %}
+                    Admins can disable or delete normal accounts and fix or delete games. Only the super admin
+                    ({{ super_admin or "the account in the server's .env" }}) can remove, disable or delete another admin,
+                    and upload or change mod versions.
+                {% endif %}
+            </p>
 
             <div class="stats">
                 <div class="stat-card">
@@ -14,7 +28,7 @@
                 </div>
                 <div class="stat-card">
                     <div class="stat-label">Admins</div>
-                    <div class="stat-value">{{ users|selectattr('admin')|list|length }}</div>
+                    <div class="stat-value">{{ users|selectattr('admin')|rejectattr('disabled')|list|length }}</div>
                 </div>
                 <div class="stat-card">
                     <div class="stat-label">Games submitted</div>
@@ -24,6 +38,11 @@
                     <div class="stat-label">Tags added</div>
                     <div class="stat-value">{{ users|sum(attribute='tags') }}</div>
                 </div>
+                <a class="stat-card stat-card-link" href="{{ url_for('games') }}?conflicts=1"
+                   title="Games several people sent whose copies disagree. Open one to see what differs and fix the wrong copy">
+                    <div class="stat-label">Games whose copies disagree</div>
+                    <div class="stat-value{{ ' conflict-count' if conflict_games }}">{{ conflict_games }}</div>
+                </a>
             </div>
 
             <section class="section">
@@ -53,7 +72,7 @@
                         </thead>
                         <tbody>
                         {% for u in users %}
-                            <tr class="user-row" data-search="{{ ([u.username] + u.names|map(attribute='name')|list)|join(' ')|lower }}">
+                            <tr class="user-row{{ ' disabled-row' if u.disabled }}" data-search="{{ ([u.username] + u.names|map(attribute='name')|list)|join(' ')|lower }}">
                                 <td>
                                     <div class="player-cell">
                                         <img class="player-head"
@@ -61,8 +80,10 @@
                                              onerror="this.onerror=null; this.src=document.body.dataset.defaultHead;"
                                              alt="" loading="lazy">
                                         <span class="player-name">{{ u.username }}</span>
-                                        {% if u.admin %}<span class="mini-badge admin-badge">ADMIN</span>{% endif %}
-                                        {% if u.username == session.get('username') %}<span class="mini-badge">YOU</span>{% endif %}
+                                        {% if u.super %}<span class="mini-badge admin-badge" title="The account in the server's .env">SUPER ADMIN</span>
+                                        {% elif u.admin %}<span class="mini-badge admin-badge">ADMIN</span>{% endif %}
+                                        {% if u.disabled %}<span class="mini-badge disabled-badge" title="Can't log in, and their API key doesn't work">DISABLED</span>{% endif %}
+                                        {% if u.username == me %}<span class="mini-badge">YOU</span>{% endif %}
                                     </div>
                                 </td>
                                 <td class="names-cell">
@@ -93,10 +114,19 @@
                                     <span class="key-dot {{ 'on' if u.urchin_key }}" title="Urchin key: {{ 'yes' if u.urchin_key else 'no' }}">Urchin</span>
                                 </td>
                                 <td class="row-actions">
-                                    {% if not u.admin %}
-                                        <button class="btn btn-gray btn-small" data-action="make-admin" data-user="{{ u.username }}">Make admin</button>
-                                    {% elif u.username != session.get('username') %}
-                                        <button class="btn btn-gray btn-small" data-action="remove-admin" data-user="{{ u.username }}">Remove admin</button>
+                                    {% set can_manage = u.username != me and not u.super and (not u.admin or me_super) %}
+                                    {% if not u.admin and not u.disabled %}
+                                        {{ action_button(u, "make-admin", "Make admin") }}
+                                    {% elif u.admin and not u.super and me_super and u.username != me %}
+                                        {{ action_button(u, "remove-admin", "Remove admin") }}
+                                    {% endif %}
+                                    {% if can_manage and (u.games or u.tags) %}
+                                        {{ action_button(u, "move", "Move games & tags") }}
+                                    {% endif %}
+                                    {% if can_manage %}
+                                        {% if u.disabled %}{{ action_button(u, "enable", "Enable") }}
+                                        {% else %}{{ action_button(u, "disable", "Disable") }}{% endif %}
+                                        {{ action_button(u, "delete", "Delete", "btn-red") }}
                                     {% endif %}
                                 </td>
                             </tr>
@@ -107,6 +137,30 @@
                     </table>
                 </div>
             </section>
+
+            {% if former %}
+                <section class="section">
+                    <div class="section-header">
+                        <div class="section-title">Deleted accounts with games or tags left</div>
+                    </div>
+                    <p class="admin-intro section-intro">These accounts were deleted but their games and tags were kept under their old name. Move them to an account to have them count for that person.</p>
+                    <div class="table-wrapper">
+                        <table class="admin-table">
+                            <thead><tr><th>Old account</th><th class="num">Games</th><th class="num">Tags</th><th></th></tr></thead>
+                            <tbody>
+                            {% for f in former %}
+                                <tr>
+                                    <td><span class="player-name">{{ f.username }}</span> <span class="mini-badge disabled-badge">DELETED</span></td>
+                                    <td class="num">{% if f.games %}<a class="player-link" href="{{ url_for('games') }}?submitter={{ f.username|urlencode }}">{{ f.games }}</a>{% else %}<span class="faint">0</span>{% endif %}</td>
+                                    <td class="num">{% if f.tags %}<a class="player-link" href="{{ url_for('home') }}?q={{ f.username|urlencode }}">{{ f.tags }}</a>{% else %}<span class="faint">0</span>{% endif %}</td>
+                                    <td class="row-actions">{{ action_button(f, "move", "Move games & tags") }}</td>
+                                </tr>
+                            {% endfor %}
+                            </tbody>
+                        </table>
+                    </div>
+                </section>
+            {% endif %}
         </div>
 {% endblock %}
 
@@ -154,39 +208,173 @@
             document.getElementById("usersTitle").textContent = shown === rows.length ? "Users" : `Users (${shown} of ${rows.length})`;
         });
 
-        // MAKE / REMOVE ADMIN, after a warning
+        // ACTIONS, each after a warning
 
         const confirmText = document.getElementById("adminConfirmText");
         const confirmButton = document.getElementById("adminConfirmButton");
+        const plural = (n, word) => `${n} ${word}${n === 1 ? "" : "s"}`;
+        const ACCOUNTS = {{ users|map(attribute='username')|list|tojson }};
+
+        // a dropdown of the accounts data can be moved to (everyone but the one it comes from)
+        function accountSelect(except) {
+            const select = el("select", "form-control");
+            select.id = "adminTarget";
+            const first = el("option", "", "Pick an account...");
+            first.value = "";
+            select.appendChild(first);
+            ACCOUNTS.filter(a => a !== except).forEach(a => {
+                const o = el("option", "", a === currentUser ? `${a} (you)` : a);
+                o.value = a;
+                select.appendChild(o);
+            });
+            return select;
+        }
+        const ADMIN_POWERS = [
+            "remove anyone's blacklist tags, not just their own",
+            "edit or delete anyone's games",
+            "disable or delete normal accounts",
+            "make other people admins",
+            "see this page: every account, their Minecraft names and activity",
+        ];
         let pending = null;
 
-        function warn(user, make) {
-            pending = { user, make };
-            document.getElementById("adminConfirmTitle").textContent = make ? `Make ${user} an admin?` : `Remove ${user} as admin?`;
+        // what each button asks before it does anything: title, text, list, the button, and the request it sends
+        const ACTIONS = {
+            "make-admin": d => ({
+                title: `Make ${d.user} an admin?`,
+                lead: `${d.user} will be able to:`, list: ADMIN_POWERS,
+                strong: "Only do this for someone you fully trust. Only the super admin can take it back.",
+                button: `Make ${d.user} an admin`, cls: "btn-red",
+                url: "{{ url_for('set_admin') }}", body: { username: d.user, admin: true },
+            }),
+            "remove-admin": d => ({
+                title: `Remove ${d.user} as admin?`,
+                lead: `${d.user} will go back to a normal account. They will no longer be able to:`, list: ADMIN_POWERS,
+                button: "Remove admin", cls: "btn-blue",
+                url: "{{ url_for('set_admin') }}", body: { username: d.user, admin: false },
+            }),
+            "disable": d => ({
+                title: `Disable ${d.user}?`,
+                lead: `${d.user} will lose access until it's enabled again:`,
+                list: ["they're logged out and can't log in",
+                       "their API key stops working, so their mod can't send games or tags or read the blacklist",
+                       `their ${plural(+d.games, "game")} and ${plural(+d.tags, "tag")} stay on the site`],
+                button: `Disable ${d.user}`, cls: "btn-red",
+                url: "{{ url_for('set_disabled') }}", body: { username: d.user, disabled: true },
+            }),
+            "enable": d => ({
+                title: `Enable ${d.user}?`,
+                lead: `${d.user} can log in again and their API key works again.`,
+                button: `Enable ${d.user}`, cls: "btn-blue",
+                url: "{{ url_for('set_disabled') }}", body: { username: d.user, disabled: false },
+            }),
+            "delete": d => ({
+                title: `Delete ${d.user}?`,
+                lead: `The account ${d.user} is removed for good: their login, their API key and the Hypixel / Urchin keys they saved.`,
+                list: ["this can't be undone",
+                       "to only take their access away for now, use Disable instead"],
+                choices: (+d.games || +d.tags) ? {
+                    label: `Their ${plural(+d.games, "game")} and the ${plural(+d.tags, "blacklist tag")} they added:`,
+                    options: [["keep", "Keep them on the site under their name"],
+                              ["move", "Move them to another account"],
+                              ["delete", "Delete them too"]],
+                    target: d.user,
+                } : null,
+                button: `Delete ${d.user}`, cls: "btn-red",
+                url: "{{ url_for('delete_account') }}", body: { username: d.user },
+                collect: () => {
+                    const choice = (document.querySelector("input[name=adminChoice]:checked") || {}).value || "keep";
+                    if (choice === "move") {
+                        const to = document.getElementById("adminTarget").value;
+                        return to ? { move_to: to } : "Pick the account to move their games and tags to";
+                    }
+                    return { delete_data: choice === "delete" };
+                },
+            }),
+            "move": d => ({
+                title: `Move ${d.user}'s games and tags?`,
+                lead: `They'll count as the other account's from now on: in its games, record and stats, and as the one who added the tags. `
+                    + `The Minecraft names they were sent from move with them.`,
+                move: { games: +d.games, tags: +d.tags, from: d.user },
+                button: "Move them", cls: "btn-blue",
+                url: "{{ url_for('transfer_account_data') }}", body: { from: d.user },
+                collect: () => {
+                    const to = document.getElementById("adminTarget").value;
+                    if (!to) return "Pick the account to move them to";
+                    const games = document.getElementById("moveGames"), tags = document.getElementById("moveTags");
+                    const body = { to, games: games ? games.checked : false, tags: tags ? tags.checked : false };
+                    return body.games || body.tags ? body : "Pick games, tags or both";
+                },
+            }),
+        };
+
+        function warn(action, data) {
+            const a = ACTIONS[action](data);
+            pending = a;
+            document.getElementById("adminConfirmTitle").textContent = a.title;
             confirmText.innerHTML = "";
-            const lead = el("p", "", make
-                ? `${user} will get full control of the site, the same as you:`
-                : `${user} will go back to a normal account. They will no longer be able to:`);
-            const list = el("ul");
-            ["remove anyone's blacklist tags, not just their own",
-             "upload mod versions that every user is told to download, and delete old ones",
-             "make other people admins, and remove other admins (including you)",
-             "see this page: every account, their Minecraft names and activity"].forEach(t => list.appendChild(el("li", "", t)));
-            confirmText.append(lead, list);
-            if (make) confirmText.appendChild(el("p", "warning-strong", "Only do this for someone you fully trust. Another admin can undo it, but not before they've had that access."));
-            confirmButton.textContent = make ? `Make ${user} an admin` : `Remove admin`;
-            confirmButton.className = make ? "btn btn-red" : "btn btn-blue";
+            confirmText.appendChild(el("p", "", a.lead));
+            if (a.list) {
+                const list = el("ul");
+                a.list.forEach(t => list.appendChild(el("li", "", t)));
+                confirmText.appendChild(list);
+            }
+            const checkbox = (id, text) => {
+                const label = el("label", "filter-check confirm-check");
+                const box = el("input");
+                box.type = "checkbox";
+                box.id = id;
+                box.checked = true;
+                label.append(box, ` ${text}`);
+                return label;
+            };
+            if (a.choices) {
+                confirmText.appendChild(el("p", "confirm-label", a.choices.label));
+                const target = accountSelect(a.choices.target);
+                const targetRow = el("div", "confirm-target");
+                targetRow.hidden = true;
+                targetRow.appendChild(target);
+                a.choices.options.forEach(([value, text], i) => {
+                    const label = el("label", "filter-check confirm-check");
+                    const radio = el("input");
+                    radio.type = "radio";
+                    radio.name = "adminChoice";
+                    radio.value = value;
+                    radio.checked = i === 0;
+                    radio.onchange = () => { targetRow.hidden = value !== "move"; };
+                    label.append(radio, ` ${text}`);
+                    confirmText.appendChild(label);
+                    if (value === "move") confirmText.appendChild(targetRow);
+                });
+            }
+            if (a.move) {
+                const target = el("label", "confirm-label", "Move them to:");
+                target.appendChild(accountSelect(a.move.from));
+                confirmText.appendChild(target);
+                if (a.move.games) confirmText.appendChild(checkbox("moveGames", `Their ${plural(a.move.games, "game")}`));
+                if (a.move.tags) confirmText.appendChild(checkbox("moveTags", `The ${plural(a.move.tags, "blacklist tag")} they added`));
+            }
+            confirmText.appendChild(el("p", "confirm-error"));
+            if (a.strong) confirmText.appendChild(el("p", "warning-strong", a.strong));
+            confirmButton.textContent = a.button;
+            confirmButton.className = `btn ${a.cls}`;
             openModal("adminConfirmModal");
         }
 
         document.querySelectorAll("[data-action]").forEach(button => button.addEventListener("click", () =>
-            warn(button.dataset.user, button.dataset.action === "make-admin")));
+            warn(button.dataset.action, button.dataset)));
 
         confirmButton.addEventListener("click", async () => {
             if (!pending) return;
+            const extra = pending.collect ? pending.collect() : {};
+            if (typeof extra === "string") {
+                confirmText.querySelector(".confirm-error").textContent = extra;
+                return;
+            }
+            const body = { ...pending.body, ...extra };
             confirmButton.disabled = true;
             try {
-                await api("{{ url_for('set_admin') }}", { json: { username: pending.user, admin: pending.make } });
+                await api(pending.url, { json: body });
                 window.location.reload();
             } catch (error) {
                 closeModal("adminConfirmModal");

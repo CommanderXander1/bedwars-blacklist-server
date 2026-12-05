@@ -22,6 +22,9 @@ dotenv.load_dotenv()
 DB_PATH = os.getenv("DATABASE_PATH", "database.db")
 MOD_FILES_DIR = os.getenv("MOD_FILES_DIR", "mod_files")  # uploaded mod jars
 API_KEY_HEADER = "api-key"
+# the account from .env: always an admin, and the only one who can take admin rights away from other admins or
+# disable / delete an admin's account. nobody can disable, delete or demote it
+SUPER_ADMIN = (os.getenv("ADMIN_USERNAME") or "").strip() or None
 # optional: lets the website refresh a player's stats itself (overall from hypixel, daily / weekly from urchin)
 
 app = Flask(__name__)
@@ -359,11 +362,12 @@ def password_matches(stored: str, password: str) -> tuple[bool, bool]:
 def current_user() -> str | None:
     """website session first, then the api-key header"""
     if "username" in session:
-        return session["username"]
+        return session_user()
     key = request.headers.get(API_KEY_HEADER)
     if not key:
         return None
-    row = db().execute("SELECT username, api_key_plain FROM user WHERE api_key = ?", (hash_api_key(key),)).fetchone()
+    row = db().execute("SELECT username, api_key_plain FROM user WHERE api_key = ? AND disabled = 0",
+                       (hash_api_key(key),)).fetchone()
     if row is None:
         return None
     if row[1] is None:
@@ -374,18 +378,42 @@ def current_user() -> str | None:
     return row[0]
 
 
+def session_user() -> str | None:
+    """the logged in account, or None (and the session is ended) once it was disabled or deleted by an admin"""
+    username = session.get("username")
+    if username is None:
+        return None
+    if "account_ok" not in g:
+        g.account_ok = db().execute("SELECT 1 FROM user WHERE username = ? AND disabled = 0", (username,)).fetchone() is not None
+    if not g.account_ok:
+        session.clear()
+        return None
+    return username
+
+
 def is_admin(username: str) -> bool:
-    row = db().execute("SELECT admin FROM user WHERE username = ?", (username,)).fetchone()
+    row = db().execute("SELECT admin FROM user WHERE username = ? AND disabled = 0", (username,)).fetchone()
     return bool(row and row[0])
+
+
+def is_super_admin(username: str | None) -> bool:
+    return bool(username) and username == SUPER_ADMIN
+
+
+def can_release_mod(username: str | None) -> bool:
+    """uploading, switching and deleting mod versions: the super admin only, since every user's mod is told to get
+    (and may install) whatever is current"""
+    return is_super_admin(username) and is_admin(username)
 
 
 def login_required(f):
     # website pages, redirects to login
     @wraps(f)
     def decorated_function(*args, **kwargs):
-        if "username" not in session:
+        user = session_user()
+        if user is None:
             return redirect(url_for("login"))
-        g.user = session["username"]
+        g.user = user
         return f(*args, **kwargs)
     return decorated_function
 
@@ -495,9 +523,12 @@ def login():
 
     username = request.form.get("username") or ""
     password = request.form.get("password") or ""
-    row = db().execute("SELECT username, password FROM user WHERE username = ?", (username,)).fetchone()
+    row = db().execute("SELECT username, password, disabled FROM user WHERE username = ?", (username,)).fetchone()
     if row is not None:
         ok, rehash = password_matches(row["password"], password)
+        if ok and row["disabled"]:
+            flash("This account has been disabled by an admin", "error")
+            return render_template("login.html")
         if ok:
             if rehash:
                 db().execute("UPDATE user SET password = ? WHERE username = ?", (hash_password(password), username))
@@ -577,6 +608,19 @@ def check_stat_key(kind: str, key: str) -> str | None:
     return None
 
 
+@app.url_defaults
+def static_version(endpoint, values):
+    """
+    static links carry the file's modified time (?v=...), so browsers and cloudflare fetch the new js / css right after
+    an update instead of running a cached old copy against the new pages
+    """
+    if endpoint == "static" and "filename" in values and "v" not in values:
+        try:
+            values["v"] = int(os.path.getmtime(os.path.join(app.static_folder, values["filename"])))
+        except OSError:
+            pass
+
+
 @app.context_processor
 def settings_keys():
     """the settings window shows whether the user has saved hypixel / urchin keys (only their last characters)"""
@@ -619,7 +663,8 @@ def save_stat_keys():
 def nav_admin():
     """the sidebar shows the Admin link to admins only"""
     username = session.get("username")
-    return {"nav_is_admin": bool(username) and is_admin(username)}
+    admin = bool(username) and is_admin(username)
+    return {"nav_is_admin": admin, "nav_is_super_admin": admin and is_super_admin(username)}
 
 
 def admin_users() -> list[dict]:
@@ -627,9 +672,10 @@ def admin_users() -> list[dict]:
     con = db()
     users = {r["username"]: {
         "username": r["username"], "admin": bool(r["admin"]), "api_key": r["api_key"] is not None,
+        "disabled": bool(r["disabled"]), "super": is_super_admin(r["username"]),
         "hypixel_key": r["hypixel_key"] is not None, "urchin_key": r["urchin_key"] is not None,
         "names": {}, "games": 0, "wins": 0, "losses": 0, "last_game": None, "tags": 0, "last_tag": None,
-    } for r in con.execute("SELECT username, admin, api_key, hypixel_key, urchin_key FROM user")}
+    } for r in con.execute("SELECT username, admin, disabled, api_key, hypixel_key, urchin_key FROM user")}
 
     def name_seen(user, name, at, kind):
         u = users.get(user)
@@ -662,8 +708,21 @@ def admin_users() -> list[dict]:
         u["names"] = sorted(u["names"].values(), key=lambda n: n["last"] or "", reverse=True)
         u["last_active"] = max(filter(None, (u["last_game"], u["last_tag"])), default=None)
         out.append(u)
-    out.sort(key=lambda u: (not u["admin"], -(u["games"] + u["tags"]), u["username"].lower()))
+    out.sort(key=lambda u: (not u["super"], not u["admin"], u["disabled"], -(u["games"] + u["tags"]), u["username"].lower()))
     return out
+
+
+def former_accounts() -> list[dict]:
+    """names games or tags are still filed under whose account was deleted (their data kept), for moving them on"""
+    con = db()
+    out = {}
+    for name, count in con.execute("SELECT submitted_by, COUNT(*) FROM game WHERE submitted_by IS NOT NULL "
+                                   "AND submitted_by NOT IN (SELECT username FROM user) GROUP BY submitted_by"):
+        out.setdefault(name, {"username": name, "games": 0, "tags": 0})["games"] = count
+    for name, count in con.execute("SELECT added_by, COUNT(*) FROM player WHERE added_by IS NOT NULL "
+                                   "AND added_by NOT IN (SELECT username FROM user) GROUP BY added_by"):
+        out.setdefault(name, {"username": name, "games": 0, "tags": 0})["tags"] = count
+    return sorted(out.values(), key=lambda f: f["username"].lower())
 
 
 @app.route("/admin", methods=["GET"])
@@ -671,30 +730,191 @@ def admin_users() -> list[dict]:
 def admin_page():
     if not is_admin(g.user):
         return redirect(url_for("home"))
-    return render_template("admin.html", active_page="admin", has_api_key=has_api_key(g.user), users=admin_users())
+    return render_template("admin.html", active_page="admin", has_api_key=has_api_key(g.user), users=admin_users(),
+                           me=g.user, me_super=is_super_admin(g.user), super_admin=SUPER_ADMIN,
+                           former=former_accounts(),
+                           conflict_games=db().execute(
+                               "SELECT COUNT(*) FROM game WHERE duplicate_of IS NULL AND conflicts > 0").fetchone()[0])
+
+
+def admin_target(data):
+    """(the account row the admin action in the body is about, None) or (None, error response)"""
+    if not is_admin(g.user):
+        return None, fail("You are not an admin", 403)
+    username = str(data.get("username") or "").strip()
+    row = db().execute("SELECT username, admin, disabled FROM user WHERE username = ?", (username,)).fetchone()
+    if row is None:
+        return None, fail("no account with that name", 404)
+    return row, None
+
+
+def manage_refusal(target) -> str | None:
+    """
+    why g.user may not disable / delete that account, or None if they may. admins manage normal accounts; only the
+    super admin (.env's ADMIN_USERNAME) manages other admins; nobody manages the super admin or themselves
+    """
+    if target["username"] == g.user:
+        return "you can't do that to your own account"
+    if is_super_admin(target["username"]):
+        return "that's the super admin (the account in the server's .env), nobody can change it"
+    if target["admin"] and not is_super_admin(g.user):
+        return "only the super admin can do that to another admin"
+    return None
+
+
+def admin_log(message: str) -> None:
+    print(f"[admin] {g.user} {message}", flush=True)
 
 
 @app.route("/admin/set-admin", methods=["POST"])
 @login_required
 def set_admin():
-    """body {"username", "admin": bool}: website admins only. admins can't remove their own admin rights"""
+    """
+    body {"username", "admin": bool}: website admins only. any admin can make someone an admin; only the super admin
+    can take admin rights away (from anyone but themselves)
+    """
+    data = json_body() or {}
+    row, error = admin_target(data)
+    if error:
+        return error
+    make = as_bool(data.get("admin"))
+    if make is None:
+        return fail("admin must be true or false")
+    if make and row["disabled"]:
+        return fail("that account is disabled, enable it first")
+    if not make:
+        if is_super_admin(row["username"]):
+            return fail("the super admin is always an admin")
+        if not is_super_admin(g.user):
+            return fail("only the super admin can remove an admin", 403)
+    db().execute("UPDATE user SET admin = ? WHERE username = ?", (int(make), row["username"]))
+    db().commit()
+    admin_log(f"{'made' if make else 'removed'} {row['username']} {'an admin' if make else 'as admin'}")
+    return jsonify({"success": True, "username": row["username"], "admin": make}), 200
+
+
+@app.route("/admin/set-disabled", methods=["POST"])
+@login_required
+def set_disabled():
+    """
+    body {"username", "disabled": bool}: a disabled account can't log in, its sessions end and its api key stops
+    working (the mod gets 401). its games and tags stay. enabling it gives the same access back
+    """
+    data = json_body() or {}
+    row, error = admin_target(data)
+    if error:
+        return error
+    disabled = as_bool(data.get("disabled"))
+    if disabled is None:
+        return fail("disabled must be true or false")
+    refusal = manage_refusal(row)
+    if refusal:
+        return fail(refusal, 403)
+    db().execute("UPDATE user SET disabled = ? WHERE username = ?", (int(disabled), row["username"]))
+    db().commit()
+    admin_log(f"{'disabled' if disabled else 'enabled'} {row['username']}")
+    return jsonify({"success": True, "username": row["username"], "disabled": disabled}), 200
+
+
+def transfer_data(con, source: str, target: str, games: bool = True, tags: bool = True) -> tuple[int, int]:
+    """
+    gives everything source sent to target: their games (submitted_by) and the blacklist tags they added (added_by).
+    the minecraft names stay as they were sent, so they show up as more of target's names. doesn't commit
+    """
+    moved_games = con.execute("UPDATE game SET submitted_by = ? WHERE submitted_by = ?", (target, source)).rowcount if games else 0
+    moved_tags = con.execute("UPDATE player SET added_by = ? WHERE added_by = ?", (target, source)).rowcount if tags else 0
+    return moved_games, moved_tags
+
+
+def transfer_target(name) -> tuple[str | None, object]:
+    """(the existing account games / tags can be moved to, None) or (None, error response)"""
+    row = db().execute("SELECT username FROM user WHERE username = ?", (str(name or "").strip(),)).fetchone()
+    if row is None:
+        return None, fail("pick an existing account to move them to", 400)
+    return row["username"], None
+
+
+@app.route("/admin/transfer", methods=["POST"])
+@login_required
+def transfer_account_data():
+    """
+    body {"from", "to", "games": bool, "tags": bool} (both default true): moves an account's games and the tags it added
+    to another account. "from" may also be the name of an account that was deleted with its data kept. same rules as
+    disabling: admins move normal accounts' data, the super admin anyone's
+    """
     if not is_admin(g.user):
         return fail("You are not an admin", 403)
     data = json_body() or {}
-    username, make = str(data.get("username") or "").strip(), as_bool(data.get("admin"))
-    if make is None:
-        return fail("admin must be true or false")
-    row = db().execute("SELECT username, admin FROM user WHERE username = ?", (username,)).fetchone()
-    if row is None:
-        return fail("no account with that name", 404)
-    if not make and row["username"] == g.user:
-        return fail("you can't remove your own admin rights, ask another admin")
-    if not make and row["admin"] and db().execute("SELECT COUNT(*) FROM user WHERE admin = 1").fetchone()[0] <= 1:
-        return fail("that's the last admin")
-    db().execute("UPDATE user SET admin = ? WHERE username = ?", (int(make), row["username"]))
-    db().commit()
-    print(f"[admin] {g.user} {'made' if make else 'removed'} {row['username']} {'an admin' if make else 'as admin'}")
-    return jsonify({"success": True, "username": row["username"], "admin": make}), 200
+    source = str(data.get("from") or "").strip()
+    target, error = transfer_target(data.get("to"))
+    if error:
+        return error
+    if not source:
+        return fail("from is required")
+    if source == target:
+        return fail("pick a different account to move them to")
+    row = db().execute("SELECT username, admin, disabled FROM user WHERE username = ?", (source,)).fetchone()
+    if row is not None:  # an existing account; a deleted one's leftover games and tags can always be moved
+        refusal = manage_refusal(row) if row["username"] != g.user else None
+        if refusal:
+            return fail(refusal, 403)
+    games, tags = as_bool(data.get("games")), as_bool(data.get("tags"))
+    games, tags = games is not False, tags is not False
+    if not games and not tags:
+        return fail("pick games, tags or both")
+    con = db()
+    try:
+        moved = transfer_data(con, source, target, games, tags)
+        con.commit()
+    except sqlite3.Error as e:
+        con.rollback()
+        return fail(f"could not move them: {e}", 500)
+    admin_log(f"moved {moved[0]} games and {moved[1]} tags from {source} to {target}")
+    return jsonify({"success": True, "from": source, "to": target, "games_moved": moved[0], "tags_moved": moved[1]}), 200
+
+
+@app.route("/admin/delete-user", methods=["POST"])
+@login_required
+def delete_account():
+    """
+    body {"username", "delete_data": bool, "move_to": account}: removes the account (login, api key, its own hypixel /
+    urchin keys). with move_to its games and the blacklist tags it added go to that account; with delete_data they're
+    deleted; with neither they stay under its old name
+    """
+    data = json_body() or {}
+    row, error = admin_target(data)
+    if error:
+        return error
+    refusal = manage_refusal(row)
+    if refusal:
+        return fail(refusal, 403)
+    username = row["username"]
+    move_to = None
+    if data.get("move_to"):
+        move_to, error = transfer_target(data.get("move_to"))
+        if error:
+            return error
+        if move_to == username:
+            return fail("pick a different account to move their games and tags to")
+    con = db()
+    games = tags = 0
+    try:
+        if move_to:
+            games, tags = transfer_data(con, username, move_to)
+        elif as_bool(data.get("delete_data")):
+            ids = [r[0] for r in con.execute("SELECT id FROM game WHERE submitted_by = ? ORDER BY rowid", (username,))]
+            games = delete_games(con, ids)
+            tags = con.execute("DELETE FROM player WHERE added_by = ?", (username,)).rowcount
+        con.execute("DELETE FROM user WHERE username = ?", (username,))
+        con.commit()
+    except sqlite3.Error as e:
+        con.rollback()
+        return fail(f"could not delete the account: {e}", 500)
+    if move_to:
+        admin_log(f"deleted the account {username}, moving {games} games and {tags} tags to {move_to}")
+        return jsonify({"success": True, "username": username, "moved_to": move_to, "games_moved": games, "tags_moved": tags}), 200
+    admin_log(f"deleted the account {username}" + (f" with {games} games and {tags} tags" if games or tags else ""))
+    return jsonify({"success": True, "username": username, "games_deleted": games, "tags_deleted": tags}), 200
 
 
 @app.route("/whitelist_user", methods=["POST"])
@@ -1755,6 +1975,65 @@ def clamp_str(value, length=64) -> str | None:
     return str(value)[:length]
 
 
+# a chat line some client mods make the mod see twice (they re-send messages they rewrote) shows up as the same event
+# twice within a second. none of these can really happen that fast: a final kill or a broken bed happens once, and a
+# player takes 5 seconds to respawn before they can die again. per event type: (event field, game_player column it counted in)
+REPEATABLE_EVENTS = {
+    "FINAL_KILL": (("player", "final_deaths"), ("by", "final_kills")),
+    "KILL": (("player", "deaths"), ("by", "kills")),
+    "DEATH": (("player", "deaths"),),
+    "BED_BROKEN": (("by", "beds_broken"),),
+}
+
+
+def split_repeats(events: list) -> tuple[list, list]:
+    """(events without repeated lines, the repeats taken out)"""
+    kept, repeats, last = [], [], {}
+    for e in events:
+        if isinstance(e, dict) and e.get("type") in REPEATABLE_EVENTS:
+            key = (e["type"], *(str(e.get(f) or "").lower() for f in ("player", "by", "team")))
+            t = as_int(e.get("t"))
+            if t is not None and key in last and 0 <= t - last[key] <= 1:
+                repeats.append(e)
+                continue
+            if t is not None:
+                last[key] = t
+        kept.append(e)
+    return kept, repeats
+
+
+def undo_repeats(con, game_id: str, repeats: list) -> None:
+    """takes what each repeated line added off the players' counts in that game. doesn't commit"""
+    for e in repeats:
+        for field, column in REPEATABLE_EVENTS[e["type"]]:
+            name = e.get(field)
+            if name:
+                con.execute(f"UPDATE game_player SET {column} = MAX({column} - 1, 0) WHERE game = ? AND username = ?",
+                            (game_id, str(name)))
+
+
+def clean_stored_repeats(con) -> None:
+    """one time: takes repeated chat lines out of the games sent before the server did it on arrival"""
+    roots = set()
+    for game_id, data, edited, root in con.execute("SELECT id, data, edited_by, COALESCE(duplicate_of, id) FROM game").fetchall():
+        try:
+            extra = json.loads(data or "{}")
+        except ValueError:
+            continue
+        kept, repeats = split_repeats(extra.get("events") or [])
+        if not repeats:
+            continue
+        extra["events"] = kept
+        con.execute("UPDATE game SET data = ?, repeats_removed = ? WHERE id = ?", (json.dumps(extra), len(repeats), game_id))
+        if not edited:  # an admin already fixed this one's numbers by hand
+            undo_repeats(con, game_id, repeats)
+        roots.add(root)
+    for root in roots:
+        refresh_conflicts(con, root)
+    if roots:
+        print(f"[startup] removed repeated chat lines from {len(roots)} games", flush=True)
+
+
 @app.route("/games/add", methods=["POST"])
 @api_auth_required
 def add_game():
@@ -1771,6 +2050,7 @@ def add_game():
         return fail("players must be a list of objects")
     if not isinstance(events, list) or len(events) > 5000:
         return fail("events must be a list")
+    events, repeats = split_repeats(events)
 
     try:
         started_at = parse_time(first(data, "startedAt", "started_at"))
@@ -1811,8 +2091,8 @@ def add_game():
         cur.execute("""
             INSERT INTO game (id, timestamp, started_at, ended_at, duration, server, mode, mode_name, map, result,
                               end_reason, my_team, winning_team, player_count, replay_command, submitted_by,
-                              submitter_name, submitter_uuid, duplicate_of, data)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                              submitter_name, submitter_uuid, duplicate_of, data, repeats_removed)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
         """, (game_id, ended_at or started_at, started_at, ended_at, duration, server, mode, mode_name,
               clamp_str(data.get("map")), result, clamp_str(first(data, "endReason", "end_reason")),
               clamp_str(first(data, "myTeam", "my_team")), clamp_str(first(data, "winningTeam", "winning_team", "winner")),
@@ -1820,7 +2100,7 @@ def add_game():
               clamp_str(first(data, "replayCommand", "replay_command"), 128), g.user,
               clamp_str(self_entry.get("name")) if self_entry else None,
               clean_uuid(self_entry.get("uuid")) if self_entry else None,
-              duplicate_of, json.dumps({"events": events})))
+              duplicate_of, json.dumps({"events": events}), len(repeats) or None))
 
         stats_at = ended_at or started_at
         for p in players:
@@ -1861,11 +2141,221 @@ def add_game():
                 store_player_stats(cur, p, stats_at, f"game:{game_id}", flat=False)
             elif uuid and not nick:
                 record_stats(cur, uuid, name, stats, stats_at, f"game:{game_id}")
+        undo_repeats(con, game_id, repeats)
+        if duplicate_of is not None:
+            refresh_conflicts(con, duplicate_of)
         con.commit()
     except sqlite3.Error as e:
         con.rollback()
         return fail(f"could not store game: {e}", 500)
-    return jsonify({"success": True, "id": game_id, "duplicate_of": duplicate_of}), 200
+    return jsonify({"success": True, "id": game_id, "duplicate_of": duplicate_of, "repeats_removed": len(repeats)}), 200
+
+
+CONFLICT_COUNTS = (("final_kills", "final kills"), ("final_deaths", "final deaths"), ("beds_broken", "beds"),
+                   ("kills", "kills"), ("deaths", "deaths"))
+
+
+def game_conflicts(con, game_id) -> dict | None:
+    """
+    compares every copy of a game several people sent: {"root", "copies", "conflicts", "notes"}, or None if it was
+    sent once. a conflict is a player whose team, won, finals, final deaths, beds, kills or deaths differ between
+    copies, or a different winning team. a lower count in the copy of someone who left before the game ended
+    (no GAME_END in its timeline) is expected, so it's only a note, as is a player only one copy has
+    """
+    row = con.execute("SELECT COALESCE(duplicate_of, id) FROM game WHERE id = ?", (game_id,)).fetchone()
+    if row is None:
+        return None
+    root = row[0]
+    copies = []
+    for r in con.execute("SELECT id, submitted_by, submitter_name, winning_team, data FROM game "
+                         "WHERE id = ? OR duplicate_of = ? ORDER BY rowid", (root, root)):
+        try:
+            events = json.loads(r["data"] or "{}").get("events") or []
+        except (ValueError, AttributeError):
+            events = []
+        players = {p["username"].lower(): dict(p) for p in con.execute(
+            "SELECT username, team, won, final_kills, final_deaths, beds_broken, kills, deaths FROM game_player WHERE game = ?",
+            (r["id"],))}
+        copies.append({"game": r["id"], "user": r["submitted_by"], "name": r["submitter_name"],
+                       "winning_team": r["winning_team"], "players": players,
+                       "complete": any(isinstance(e, dict) and e.get("type") == "GAME_END" for e in events)})
+    if len(copies) < 2:
+        return None
+
+    conflicts, notes = [], []
+
+    def entry(player, field, pairs):
+        conflicts.append({"player": player, "field": field,
+                          "values": [{"game": c["game"], "user": c["user"], "name": c["name"], "value": v} for c, v in pairs]})
+
+    winners = [(c, c["winning_team"]) for c in copies]
+    if len({w for _, w in winners if w}) > 1:
+        entry(None, "winning team", winners)
+
+    names = {}
+    for c in copies:
+        for key, p in c["players"].items():
+            names.setdefault(key, p["username"])
+    only_in = {}
+    for key, name in sorted(names.items()):
+        present = [(c, c["players"][key]) for c in copies if key in c["players"]]
+        if len(present) < len(copies):
+            only_in.setdefault(", ".join(c["user"] for c, _ in present), []).append(name)
+        if len(present) < 2:
+            continue
+        if len({p["team"] for _, p in present if p["team"]}) > 1:
+            entry(name, "team", [(c, p["team"]) for c, p in present])
+        if len({bool(p["won"]) for _, p in present if p["won"] is not None}) > 1:
+            entry(name, "won", [(c, None if p["won"] is None else bool(p["won"])) for c, p in present])
+        for col, label in CONFLICT_COUNTS:
+            values = [(c, p[col] or 0) for c, p in present]
+            top = max(v for _, v in values)
+            if all(v == top for _, v in values):
+                continue
+            if all(v == top or not c["complete"] for c, v in values):
+                notes.append(f"{name}'s {label} are lower in the copy of someone who left before the game ended")
+                continue
+            entry(name, label, values)
+    for senders, players in only_in.items():
+        notes.append(f"Only in {senders}'s copy: {', '.join(players)}")
+    return {"root": root, "conflicts": conflicts, "notes": notes,
+            "copies": [{"game": c["game"], "user": c["user"], "name": c["name"], "complete": c["complete"]} for c in copies]}
+
+
+def refresh_conflicts(con, game_id) -> None:
+    """stores how many conflicts the copies of that game have on its first copy (NULL when it was sent once)"""
+    info = game_conflicts(con, game_id)
+    if info is None:
+        con.execute("UPDATE game SET conflicts = NULL WHERE id = ?", (game_id,))
+        return
+    con.execute("UPDATE game SET conflicts = NULL WHERE duplicate_of = ?", (info["root"],))
+    con.execute("UPDATE game SET conflicts = ? WHERE id = ?", (len(info["conflicts"]), info["root"]))
+
+
+def delete_games(con, ids) -> int:
+    """
+    deletes games (and their players). a game other people also sent keeps existing: its next copy becomes the one
+    everyone's games use, and the remaining copies point at that one. doesn't commit
+    """
+    deleted = 0
+    for game_id in ids:
+        row = con.execute("SELECT duplicate_of FROM game WHERE id = ?", (game_id,)).fetchone()
+        if row is None:
+            continue
+        copies = [r[0] for r in con.execute("SELECT id FROM game WHERE duplicate_of = ? ORDER BY rowid", (game_id,))]
+        if copies:
+            con.execute("UPDATE game SET duplicate_of = NULL WHERE id = ?", (copies[0],))
+            con.execute("UPDATE game SET duplicate_of = ? WHERE duplicate_of = ?", (copies[0], game_id))
+        con.execute("DELETE FROM game_player WHERE game = ?", (game_id,))
+        deleted += con.execute("DELETE FROM game WHERE id = ?", (game_id,)).rowcount
+        remaining = copies[0] if copies else row[0]  # the game's first copy now, if any copy is left
+        if remaining:
+            refresh_conflicts(con, remaining)
+    return deleted
+
+
+@app.route("/games/delete", methods=["POST"])
+@api_auth_required
+def delete_game():
+    """body {"id"}: admins only. deletes that copy of the game; other people's copies of it stay"""
+    if not is_admin(g.user):
+        return fail("only admins can delete games", 403)
+    game_id = str((json_body() or {}).get("id") or "")
+    con = db()
+    row = con.execute("SELECT id, submitted_by, map, mode_name, started_at FROM game WHERE id = ?", (game_id,)).fetchone()
+    if row is None:
+        return fail("game not found", 404)
+    try:
+        delete_games(con, [game_id])
+        con.commit()
+    except sqlite3.Error as e:
+        con.rollback()
+        return fail(f"could not delete the game: {e}", 500)
+    admin_log(f"deleted game {game_id} ({row['mode_name']} {row['map']} {row['started_at']}, sent by {row['submitted_by']})")
+    return jsonify({"success": True, "id": game_id}), 200
+
+
+GAME_EDIT_TEXT = ("map", "mode_name", "my_team", "winning_team")
+PLAYER_EDIT_COUNTS = ("final_kills", "final_deaths", "kills", "deaths", "beds_broken")
+PLAYER_EDIT_FLAGS = ("won", "bed_lost")
+
+
+@app.route("/games/edit", methods=["POST"])
+@api_auth_required
+def edit_game():
+    """
+    admins only, to fix what the mod got wrong. body {"id", "game": {"submitted_by" (an account), "result", "map",
+    "mode_name", "my_team", "winning_team"}, "players": [{"username", "team", "final_kills", "final_deaths", "kills", "deaths", "beds_broken",
+    "won", "bed_lost", "remove": bool}]}. only the fields sent change; it edits this copy of the game only
+    """
+    if not is_admin(g.user):
+        return fail("only admins can edit games", 403)
+    data = json_body() or {}
+    game_id = str(data.get("id") or "")
+    con = db()
+    if con.execute("SELECT 1 FROM game WHERE id = ?", (game_id,)).fetchone() is None:
+        return fail("game not found", 404)
+    fields = data.get("game") or {}
+    lines = data.get("players") or []
+    if not isinstance(fields, dict) or not isinstance(lines, list) or not all(isinstance(p, dict) for p in lines):
+        return fail("game must be an object and players a list of objects")
+
+    game_set = {}
+    if fields.get("submitted_by"):  # whose game this copy is
+        owner, error = transfer_target(fields["submitted_by"])
+        if error:
+            return error
+        game_set["submitted_by"] = owner
+    if "result" in fields:
+        result = str(fields["result"] or "UNKNOWN").upper()
+        if result not in GAME_RESULTS:
+            return fail(f"result must be one of {', '.join(GAME_RESULTS)}")
+        game_set["result"] = result
+    for key in GAME_EDIT_TEXT:
+        if key in fields:
+            game_set[key] = clamp_str(str(fields[key]).strip(), 64) if fields[key] not in (None, "") else None
+
+    player_sets, removed = [], []
+    for p in lines:
+        name = str(p.get("username") or "")
+        if con.execute("SELECT 1 FROM game_player WHERE game = ? AND username = ?", (game_id, name)).fetchone() is None:
+            return fail(f"{name or 'that player'} isn't in this game")
+        if as_bool(p.get("remove")):
+            removed.append(name)
+            continue
+        changes = {}
+        if "team" in p:
+            changes["team"] = clamp_str(str(p["team"]).strip(), 32) if p["team"] not in (None, "") else None
+        for key in PLAYER_EDIT_COUNTS:
+            if key in p:
+                value = as_int(p[key])
+                if value is None or not 0 <= value <= 9999:
+                    return fail(f"{name}: {key.replace('_', ' ')} must be a whole number from 0 to 9999")
+                changes[key] = value
+        for key in PLAYER_EDIT_FLAGS:
+            if key in p:
+                changes[key] = None if p[key] is None else int(bool(as_bool(p[key])))
+        if changes:
+            player_sets.append((name, changes))
+
+    try:
+        for name, changes in player_sets:
+            con.execute(f"UPDATE game_player SET {', '.join(f'{k} = ?' for k in changes)} WHERE game = ? AND username = ?",
+                        [*changes.values(), game_id, name])
+        for name in removed:
+            con.execute("DELETE FROM game_player WHERE game = ? AND username = ?", (game_id, name))
+        if removed:
+            game_set["player_count"] = con.execute("SELECT COUNT(*) FROM game_player WHERE game = ?", (game_id,)).fetchone()[0]
+        game_set["edited_by"], game_set["edited_at"] = g.user, now_sql()
+        con.execute(f"UPDATE game SET {', '.join(f'{k} = ?' for k in game_set)} WHERE id = ?", [*game_set.values(), game_id])
+        refresh_conflicts(con, game_id)
+        con.commit()
+    except sqlite3.Error as e:
+        con.rollback()
+        return fail(f"could not save the game: {e}", 500)
+    admin_log(f"edited game {game_id}: {len(player_sets)} players changed, {len(removed)} removed"
+              + (f", game fields {', '.join(k for k in game_set if k not in ('edited_by', 'edited_at', 'player_count'))}" if len(game_set) > 2 else ""))
+    return query_game()
 
 
 def none_if_negative(value):
@@ -1971,6 +2461,8 @@ def game_filters(args) -> tuple[str, list]:
         where.append(own_copy() if args.get("submitter") else "g.duplicate_of IS NULL")
     if as_bool(args.get("complete_only")):
         where.append("g.player_count > 1")
+    if as_bool(args.get("conflicts")):  # several people sent it and their copies disagree
+        where.append("(SELECT r.conflicts FROM game r WHERE r.id = COALESCE(g.duplicate_of, g.id)) > 0")
     for field, column in (("mode", "g.mode_name"), ("map", "g.map"), ("submitter", "g.submitted_by"),
                           ("server", "g.server")):
         value = args.get(field)
@@ -2040,6 +2532,7 @@ GAME_LIST_SQL = f"""
            g.duplicate_of, g.replay_command,
            me.final_kills AS self_final_kills, me.final_deaths AS self_final_deaths, me.kills AS self_kills,
            me.deaths AS self_deaths, me.beds_broken AS self_beds, me.bed_lost AS self_bed_lost,
+           (SELECT r.conflicts FROM game r WHERE r.id = COALESCE(g.duplicate_of, g.id)) AS copy_conflicts,
            (SELECT COUNT(*) FROM game_player x
              WHERE x.game = g.id AND x.self = 0 AND {tag_of('x')} IS NOT NULL) AS flagged_count,
            (SELECT COUNT(*) FROM game_player x WHERE x.game = g.id AND x.self = 0
@@ -2130,6 +2623,7 @@ def query_game():
     attach_mains(game["players"])
     game["duplicates"] = [r[0] for r in con.execute("SELECT id FROM game WHERE duplicate_of = ?", (game_id,))]
     game["submitters"] = game_submitters(con, [game_id]).get(game_id, [])
+    game["copies_compared"] = game_conflicts(con, game_id)  # null when one person sent it
     return jsonify(game), 200
 
 
@@ -2525,7 +3019,8 @@ def release_path(filename: str) -> str:
 def download_page():
     releases = [release_dict(r) for r in db().execute("SELECT * FROM mod_release ORDER BY uploaded_at DESC")]
     return render_template("download.html", active_page="download", has_api_key=has_api_key(g.user),
-                           current=release_dict(current_release()), releases=releases, is_admin=is_admin(g.user))
+                           current=release_dict(current_release()), releases=releases, is_admin=can_release_mod(g.user),
+                           super_admin=SUPER_ADMIN)
 
 
 @app.route("/mod/version", methods=["POST"])
@@ -2560,9 +3055,9 @@ def mod_download():
 @app.route("/mod/upload", methods=["POST"])
 @api_auth_required
 def mod_upload():
-    """admins: multipart form with file (.jar), version, notes, current ("1" makes it the current version)"""
-    if not is_admin(g.user):
-        return fail("only admins can upload mod versions", 403)
+    """super admin: multipart form with file (.jar), version, notes, current ("1" makes it the current version)"""
+    if not can_release_mod(g.user):
+        return fail("only the super admin can upload mod versions", 403)
     request.max_content_length = MAX_MOD_SIZE + 64 * 1024  # bigger than the api's usual limit
     version = (request.form.get("version") or "").strip()
     if not VERSION_RE.match(version):
@@ -2603,9 +3098,9 @@ def mod_upload():
 @app.route("/mod/set-current", methods=["POST"])
 @api_auth_required
 def mod_set_current():
-    """admins: {"version"} becomes the version the mod's update check and the download page offer"""
-    if not is_admin(g.user):
-        return fail("only admins can change the current version", 403)
+    """super admin: {"version"} becomes the version the mod's update check and the download page offer"""
+    if not can_release_mod(g.user):
+        return fail("only the super admin can change the current version", 403)
     version = (json_body() or {}).get("version")
     con = db()
     if not isinstance(version, str) or not con.execute("SELECT 1 FROM mod_release WHERE version = ?", (version,)).fetchone():
@@ -2618,9 +3113,9 @@ def mod_set_current():
 @app.route("/mod/delete", methods=["POST"])
 @api_auth_required
 def mod_delete():
-    """admins: {"version"} removes an old version and its file (not the current one)"""
-    if not is_admin(g.user):
-        return fail("only admins can delete mod versions", 403)
+    """super admin: {"version"} removes an old version and its file (not the current one)"""
+    if not can_release_mod(g.user):
+        return fail("only the super admin can delete mod versions", 403)
     version = (json_body() or {}).get("version")
     con = db()
     row = con.execute("SELECT * FROM mod_release WHERE version = ?", (version,)).fetchone() if isinstance(version, str) else None
@@ -2685,6 +3180,8 @@ def init_db(path: str = DB_PATH) -> None:
                 "api_key_plain"):  # their api key itself (api_key is its hash), so Settings can show it again
         if col not in columns(con, "user"):
             con.execute(f"ALTER TABLE user ADD COLUMN {col} TEXT")
+    if "disabled" not in columns(con, "user"):  # an admin turned the account off: no login, no api key
+        con.execute("ALTER TABLE user ADD COLUMN disabled BOOLEAN NOT NULL DEFAULT 0")
 
     con.execute("""
         CREATE TABLE IF NOT EXISTS player (
@@ -2833,6 +3330,22 @@ def init_db(path: str = DB_PATH) -> None:
             data TEXT  -- events and anything else without its own column
         )
     """)
+    for col in ("edited_by", "edited_at"):  # the admin who last fixed this game's stats by hand, and when
+        if col not in columns(con, "game"):
+            con.execute(f"ALTER TABLE game ADD COLUMN {col} TEXT")
+    if "repeats_removed" not in columns(con, "game"):
+        # how many chat lines the sender's client showed twice were taken out of this game (NULL: none)
+        con.execute("ALTER TABLE game ADD COLUMN repeats_removed INTEGER")
+        repeats_new = True
+    else:
+        repeats_new = False
+    if "conflicts" not in columns(con, "game"):
+        # on a game's first copy: how many things its copies disagree on (NULL when one person sent it)
+        con.execute("ALTER TABLE game ADD COLUMN conflicts INTEGER")
+        for (root,) in con.execute("SELECT DISTINCT duplicate_of FROM game WHERE duplicate_of IS NOT NULL").fetchall():
+            refresh_conflicts(con, root)
+    if repeats_new:
+        clean_stored_repeats(con)
     for index in ("timestamp", "mode_name", "map", "submitted_by", "server, started_at", "duplicate_of"):
         con.execute(f"CREATE INDEX IF NOT EXISTS game_{index.split(',')[0]} ON game({index})")
 
@@ -2907,6 +3420,8 @@ def init_db(path: str = DB_PATH) -> None:
             INSERT INTO user (username, password, admin) VALUES (?, ?, 1)
             ON CONFLICT DO NOTHING
         """, (admin_name, hash_password(admin_password)))
+    if admin_name:  # the super admin is always an admin and can't be locked out
+        con.execute("UPDATE user SET admin = 1, disabled = 0 WHERE username = ?", (admin_name.strip(),))
 
     con.commit()
     con.close()

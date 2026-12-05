@@ -13,6 +13,7 @@
 
 <body
     data-current-user="{{ session.get('username', '') }}"
+    data-is-admin="{{ 1 if nav_is_admin else '' }}"
     data-default-head="{{ url_for('static', filename='player_heads/default.png') }}"
     data-games-url="{{ url_for('games') }}"
     data-denick-url="{{ url_for('denick_page') }}"

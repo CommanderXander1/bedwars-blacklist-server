@@ -4,6 +4,7 @@
 const TZ = -new Date().getTimezoneOffset();
 const GAMES_URL = document.body.dataset.gamesUrl;
 const DENICK_URL = document.body.dataset.denickUrl;
+const IS_ADMIN = !!document.body.dataset.isAdmin;
 
 /**
  * What the page adds to the player window:
@@ -292,6 +293,18 @@ function renderGame(game) {
         w.appendChild(mcSpan(game.winning_team, teamCode(game.winning_team)));
         top.appendChild(w);
     }
+    if (IS_ADMIN) {
+        const tools = el("span", "game-admin-tools");
+        const edit = el("button", "btn btn-gray btn-small", "Edit stats");
+        edit.type = "button";
+        edit.title = "Admins: fix what the mod recorded wrong";
+        edit.onclick = () => renderGameEditor(game);
+        const del = el("button", "btn btn-red btn-small", "Delete game");
+        del.type = "button";
+        del.onclick = () => deleteGame(game);
+        tools.append(edit, del);
+        top.appendChild(tools);
+    }
     content.appendChild(top);
 
     const meta = el("div", "game-meta");
@@ -328,6 +341,12 @@ function renderGame(game) {
     metaItem("Server", game.server);
     metaItem("Ended", game.end_reason === "left" ? "left early" : game.end_reason);
     metaItem("Replay", game.replay_command);
+    if (game.repeats_removed) {
+        metaItem("Fixed", `${game.repeats_removed} repeated chat line${game.repeats_removed === 1 ? "" : "s"} removed`);
+        meta.lastChild.title = "The sender's client showed these kill / bed lines twice (usually a chat mod), "
+            + "so they were taken out and the counts lowered to match";
+    }
+    if (game.edited_by) metaItem("Edited by", `${game.edited_by} (admin), ${localTime(game.edited_at)}`);
     const lobby = game.players.filter(p => !p.self);
     const known = lobby.filter(p => !p.nick && p.fkdr !== null && p.fkdr >= 0);
     const stars = lobby.filter(p => !p.nick && p.star !== null && p.star >= 0);
@@ -338,7 +357,11 @@ function renderGame(game) {
     metaItem("Lobby", `FKDR ${dec(lobbyFkdr)} · star ${lobbyStar === null ? "-" : Math.round(lobbyStar)} · `
         + `${tagged} tagged · ${lobby.filter(p => p.nick).length} nicks`);
     metaItem("Whole game", `${total("final_kills")} finals · ${total("beds_broken")} beds · ${total("kills")} kills`);
+    const compared = game.copies_compared;
+    if (compared && !compared.conflicts.length) metaItem("Copies", `all ${compared.copies.length} agree`);
     content.appendChild(meta);
+    const conflicts = conflictBox(game);
+    if (conflicts) content.appendChild(conflicts);
 
     // players by team, winner first
     const teams = {};
@@ -430,6 +453,228 @@ function renderGame(game) {
         });
         content.appendChild(events);
     }
+}
+
+// ---------------------------------------------------------------- copies that disagree
+
+// a game several people sent whose copies don't match: what differs, with each sender's value (click one to open
+// their copy). null when it was sent once or the copies agree
+function conflictBox(game) {
+    const info = game.copies_compared;
+    if (!info || !info.conflicts.length) return null;
+    const box = el("div", "warning-box conflict-box");
+    box.appendChild(el("p", "warning-strong",
+        `The ${info.copies.length} copies of this game disagree on ${info.conflicts.length} thing${info.conflicts.length === 1 ? "" : "s"}`));
+    const show = v => v === true ? "yes" : v === false ? "no" : v === null || v === undefined || v === "" ? "-" : String(v);
+    const list = el("ul");
+    info.conflicts.forEach(c => {
+        const li = el("li");
+        li.append(c.player ? `${c.player} · ${c.field}: ` : `${c.field}: `);
+        c.values.forEach((v, i) => {
+            if (i) li.append(" · ");
+            const text = `${whoText(v.user, v.name)} ${show(v.value)}`;
+            if (v.game === game.id) {
+                li.appendChild(el("b", "", text));
+            } else {
+                const a = el("a", "player-link", text);
+                a.href = "#";
+                a.title = "Open the game as they sent it";
+                a.onclick = e => { e.preventDefault(); openGame(v.game); };
+                li.appendChild(a);
+            }
+        });
+        list.appendChild(li);
+    });
+    box.appendChild(list);
+    if (info.notes.length) {
+        const notes = el("div", "faint small");
+        notes.textContent = `Not counted: ${info.notes.join("; ")}.`;
+        box.appendChild(notes);
+    }
+    box.appendChild(el("p", "hint", IS_ADMIN
+        ? "Bold is the copy open now. Open the copy that's wrong and use Edit stats to fix it, or delete it."
+        : "Bold is the copy open now. An admin can fix the copy that's wrong."));
+    return box;
+}
+
+// ---------------------------------------------------------------- admins: fix or delete a game
+
+// tells the page a game changed or went away, so it can reload its lists
+const gamesChanged = () => document.dispatchEvent(new CustomEvent("games-changed"));
+
+async function deleteGame(game) {
+    const others = (game.submitters || []).filter(s => s.game !== game.id);
+    const text = `Delete this game (${game.mode_name || "Bedwars"} on ${game.map || "an unknown map"}, sent by ${game.submitted_by})?\n\n`
+        + (others.length
+            ? `Only ${game.submitted_by}'s copy is deleted. ${others.map(s => s.user).join(", ")} sent it too; their copy stays and takes its place.`
+            : "It's removed from everyone's games and stats.")
+        + "\n\nThis can't be undone.";
+    if (!confirm(text)) return;
+    try {
+        await api("/games/delete", { json: { id: game.id } });
+        closeModal("gameModal");
+        gamesChanged();
+    } catch (error) {
+        alert(`Could not delete the game: ${error.message}`);
+    }
+}
+
+function renderGameEditor(game) {
+    const content = document.getElementById("gameContent");
+    content.innerHTML = "";
+    const form = el("form", "game-edit");
+    const top = el("div", "game-head");
+    top.append(el("span", "game-head-title", "Edit game stats"),
+               el("span", "hint", `${game.mode_name || game.mode || "Bedwars"} · ${game.map || "Unknown map"} · sent by ${game.submitted_by}`));
+    form.appendChild(top);
+    if ((game.submitters || []).length > 1) {
+        form.appendChild(el("p", "hint", `This changes only ${game.submitted_by}'s copy of the game. `
+            + "The others who sent it keep theirs; open theirs from \"Sent by\" to fix it too."));
+    }
+    const conflicts = conflictBox(game);
+    if (conflicts) form.appendChild(conflicts);
+
+    const input = (value, type = "text", cls = "") => {
+        const i = el("input", `form-control ${cls}`);
+        i.type = type;
+        if (type === "number") { i.min = 0; i.max = 9999; i.step = 1; }
+        i.value = value ?? "";
+        return i;
+    };
+    const select = (value, options) => {
+        const s = el("select", "form-control");
+        options.forEach(([v, label]) => {
+            const o = el("option", "", label);
+            o.value = v;
+            s.appendChild(o);
+        });
+        s.value = value ?? "";
+        return s;
+    };
+    const flag = v => v === true ? "1" : v === false ? "0" : "";
+    const flagOptions = [["", "-"], ["1", "yes"], ["0", "no"]];
+
+    // the game's own fields
+    const gameFields = {
+        submitted_by: input(game.submitted_by),
+        result: select(game.result || "UNKNOWN", [["WIN", "Win"], ["LOSS", "Loss"], ["UNKNOWN", "Unknown"]]),
+        map: input(game.map), mode_name: input(game.mode_name),
+        my_team: input(game.my_team), winning_team: input(game.winning_team),
+    };
+    const grid = el("div", "game-edit-fields");
+    gameFields.submitted_by.title = "The website account this copy of the game belongs to";
+    [["Sent by (account)", "submitted_by"], ["Result (for the sender)", "result"], ["Map", "map"], ["Mode", "mode_name"], ["Sender's team", "my_team"],
+     ["Winning team", "winning_team"]].forEach(([label, key]) => {
+        const l = el("label", "game-edit-field", label);
+        l.appendChild(gameFields[key]);
+        grid.appendChild(l);
+    });
+    form.appendChild(grid);
+
+    // each player's line
+    const COUNTS = [["final_kills", "FK"], ["final_deaths", "FD"], ["kills", "K"], ["deaths", "D"], ["beds_broken", "Beds"]];
+    const table = el("table", "compact");
+    const hr = el("tr");
+    ["Player", "Team", ...COUNTS.map(c => c[1]), "Won", "Bed lost", "Remove"].forEach((h, i) =>
+        hr.appendChild(el("th", i >= 2 && i <= 6 ? "num" : "", h)));
+    const thead = el("thead");
+    thead.appendChild(hr);
+    const body = el("tbody");
+    const rows = [...game.players].sort((a, b) => (a.team || "").localeCompare(b.team || "") || a.username.localeCompare(b.username))
+        .map(p => {
+            const f = { team: input(p.team, "text", "team-input") };
+            COUNTS.forEach(([k]) => f[k] = input(p[k] ?? 0, "number", "count-input"));
+            f.won = select(flag(p.won), flagOptions);
+            f.bed_lost = select(flag(p.bed_lost), flagOptions);
+            f.remove = el("input");
+            f.remove.type = "checkbox";
+            f.remove.title = "Take this player out of the game (they weren't in it)";
+            const tr = row([cell(mcSpan(p.username, teamCode(p.team))), cell(f.team), ...COUNTS.map(([k]) => cell(f[k], "num")),
+                            cell(f.won), cell(f.bed_lost), cell(f.remove)]);
+            f.remove.onchange = () => tr.classList.toggle("removed-row", f.remove.checked);
+            body.appendChild(tr);
+            return { p, f };
+        });
+    table.append(thead, body);
+    const wrapper = el("div", "table-wrapper game-players");
+    wrapper.appendChild(table);
+    form.appendChild(wrapper);
+
+    // live totals, next to what the timeline recorded, to see what doesn't add up
+    const totals = el("div", "hint game-edit-totals");
+    const timelineFinals = (game.events || []).filter(e => e.type === "FINAL_KILL").length;
+    const updateTotals = () => {
+        const kept = rows.filter(r => !r.f.remove.checked);
+        const sum = k => kept.reduce((a, r) => a + (parseInt(r.f[k].value, 10) || 0), 0);
+        const byTeam = {};
+        kept.forEach(r => {
+            const t = r.f.team.value.trim() || "Unknown";
+            byTeam[t] = (byTeam[t] || 0) + (parseInt(r.f.final_kills.value, 10) || 0);
+        });
+        totals.textContent = `${kept.length} players · ${sum("final_kills")} finals (${sum("final_deaths")} final deaths) · `
+            + `${sum("kills")} kills · ${sum("beds_broken")} beds · the timeline has ${timelineFinals} final kills · finals by team: `
+            + Object.entries(byTeam).map(([t, v]) => `${t} ${v}`).join(", ");
+    };
+    form.addEventListener("input", updateTotals);
+    form.addEventListener("change", updateTotals);
+    updateTotals();
+    form.appendChild(totals);
+
+    const message = el("div", "message");
+    const save = el("button", "btn btn-blue", "Save");
+    save.type = "submit";
+    const cancel = el("button", "btn btn-gray", "Cancel");
+    cancel.type = "button";
+    cancel.onclick = () => renderGame(game);
+    const footer = el("div", "modal-footer");
+    footer.append(cancel, save);
+    form.append(message, footer);
+
+    form.onsubmit = async event => {
+        event.preventDefault();
+        // only what changed is sent
+        const gameChanges = {};
+        Object.entries(gameFields).forEach(([k, i]) => {
+            if (i.value.trim() !== String(game[k] ?? (k === "result" ? "UNKNOWN" : ""))) gameChanges[k] = i.value.trim();
+        });
+        const players = [];
+        let bad = null;
+        message.textContent = "";
+        message.className = "message";
+        rows.forEach(({ p, f }) => {
+            if (f.remove.checked) { players.push({ username: p.username, remove: true }); return; }
+            const c = {};
+            if (f.team.value.trim() !== (p.team || "")) c.team = f.team.value.trim();
+            for (const [k] of COUNTS) {
+                const v = f[k].value.trim();
+                if (!/^\d+$/.test(v) || +v > 9999) { bad ||= `${p.username}: ${k.replace("_", " ")} must be a whole number from 0 to 9999`; continue; }
+                if (+v !== (p[k] ?? 0)) c[k] = +v;
+            }
+            ["won", "bed_lost"].forEach(k => {
+                if (f[k].value !== flag(p[k])) c[k] = f[k].value === "" ? null : f[k].value === "1";
+            });
+            if (Object.keys(c).length) players.push({ username: p.username, ...c });
+        });
+        if (bad) {
+            message.textContent = bad;
+            message.className = "message error";
+            return;
+        }
+        if (!Object.keys(gameChanges).length && !players.length) { renderGame(game); return; }
+        const removing = players.filter(x => x.remove).map(x => x.username);
+        if (removing.length && !confirm(`Remove ${removing.join(", ")} from this game? Their line in it is deleted.`)) return;
+        save.disabled = true;
+        try {
+            renderGame(await api("/games/edit", { json: { id: game.id, game: gameChanges, players } }));
+            gamesChanged();
+        } catch (error) {
+            message.textContent = error.message;
+            message.className = "message error";
+        } finally {
+            save.disabled = false;
+        }
+    };
+    content.appendChild(form);
 }
 
 async function openGame(id) {

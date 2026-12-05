@@ -2098,3 +2098,144 @@ code {
 .person-hint b {
     color: var(--text);
 }
+
+/* ------------------------------------------------------------ admin: accounts and fixing games */
+
+.admin-intro {
+    margin: -6px 0 16px;
+    color: var(--muted);
+    font-size: 13px;
+}
+
+.mini-badge.disabled-badge {
+    color: #ff8a80;
+    border-color: rgba(255, 138, 128, 0.5);
+}
+
+.disabled-row td {
+    opacity: 0.55;
+}
+
+.disabled-row td.row-actions {
+    opacity: 1;
+}
+
+.row-actions {
+    white-space: nowrap;
+}
+
+.row-actions .btn + .btn {
+    margin-left: 4px;
+}
+
+.confirm-check {
+    display: flex;
+    gap: 6px;
+    align-items: flex-start;
+    margin: 6px 0 2px;
+    font-weight: 600;
+}
+
+.game-admin-tools {
+    display: inline-flex;
+    gap: 6px;
+    margin-left: auto;
+}
+
+.game-edit-fields {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(150px, 1fr));
+    gap: 8px 12px;
+    margin-bottom: 12px;
+}
+
+.game-edit-field {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    color: var(--muted);
+    font-size: 12px;
+}
+
+.game-edit .form-control {
+    min-height: 28px;
+    padding: 3px 6px;
+    font-size: 13px;
+}
+
+.game-edit .count-input {
+    width: 64px;
+    text-align: right;
+}
+
+.game-edit .team-input {
+    width: 90px;
+}
+
+.game-edit .removed-row td {
+    opacity: 0.4;
+    text-decoration: line-through;
+}
+
+.game-edit-totals {
+    margin: 10px 0;
+}
+
+/* ------------------------------------------------------------ copies of a game that disagree */
+
+.mini-badge.conflict-badge {
+    color: #ffb74d;
+    border-color: rgba(255, 183, 77, 0.55);
+}
+
+.conflict-box {
+    margin: 12px 0;
+    background: rgba(255, 183, 77, 0.07);
+    border-color: rgba(255, 183, 77, 0.4);
+}
+
+.conflict-box .warning-strong {
+    color: #ffb74d;
+}
+
+.conflict-box .hint {
+    margin: 6px 0 0;
+}
+
+.stat-card-link {
+    color: inherit;
+    text-decoration: none;
+}
+
+.stat-card-link:hover {
+    border-color: var(--accent, #5dade2);
+}
+
+.conflict-count {
+    color: #ffb74d;
+}
+
+.confirm-label {
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+    margin: 8px 0 4px;
+    font-weight: 600;
+}
+
+.confirm-target {
+    margin: 2px 0 6px 22px;
+}
+
+.confirm-error {
+    color: #ff8a80;
+    font-weight: 600;
+}
+
+.confirm-error:empty {
+    display: none;
+}
+
+.section-intro {
+    margin: 0 16px 10px;
+}

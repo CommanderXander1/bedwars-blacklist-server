@@ -69,6 +69,7 @@
                     <div class="filter-toggles">
                         <label class="switch"><input type="checkbox" name="flagged" value="1"><span>Blacklisted player in game</span></label>
                         <label class="switch"><input type="checkbox" name="include_duplicates" value="1"><span>Include duplicates</span></label>
+                        <label class="switch" title="Games several people sent whose copies disagree (finals, beds, teams, who won...)"><input type="checkbox" name="conflicts" value="1"><span>Copies disagree</span></label>
                     </div>
                     <div class="filters-end">
                         <span class="filters-count" id="filterCount"></span>
@@ -260,7 +261,7 @@
         // the body for every api call: filters + time frame + timezone
         function requestBody(extra = {}) {
             const body = { ...filterValues(), ...frameRange(), tz: TZ, ...extra };
-            ["flagged", "include_duplicates"].forEach(k => { if (body[k]) body[k] = true; });
+            ["flagged", "include_duplicates", "conflicts"].forEach(k => { if (body[k]) body[k] = true; });
             return body;
         }
 
@@ -667,7 +668,7 @@
                     cell(line ? `${line.final_kills}` : (game.self_final_kills ?? "-"), "num"),
                     cell(game.player_count, "num"), cell(flagged, "num"), cell(game.tagged_count ? n(game.tagged_count) : "-", "num"),
                     cell(durationText(game.duration), "num"),
-                    submittersText(game),
+                    submittersCell(game),
                 ], "clickable" + (game.duplicate_of && !filterValues().submitter && !person ? " duplicate" : ""));  // in someone's own games their copy counts
                 tr.onclick = () => openGame(game.id);
                 body.appendChild(tr);
@@ -872,6 +873,21 @@
                 if (token === refreshToken) showError(error);
             }
         }
+
+        // who sent it, and a warning when several people sent it and their copies disagree
+        function submittersCell(game) {
+            const who = submittersText(game);
+            if (!game.copy_conflicts) return who;
+            const wrap = el("span");
+            wrap.append(who, " ");
+            const badge = el("span", "mini-badge conflict-badge", "DISAGREE");
+            badge.title = `The copies of this game disagree on ${game.copy_conflicts} thing${game.copy_conflicts === 1 ? "" : "s"}: open it to see what`;
+            wrap.appendChild(badge);
+            return wrap;
+        }
+
+        // an admin edited or deleted a game in the game window
+        document.addEventListener("games-changed", () => refresh());
 
         function showError(error) {
             console.error(error);
