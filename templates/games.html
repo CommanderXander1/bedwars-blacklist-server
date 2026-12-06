@@ -664,7 +664,7 @@
                     if (who.bed) resultCell.appendChild(el("span", "mini-badge clutch", "CLUTCH"));
                 }
                 const tr = row([
-                    localTime(game.timestamp), el("span", "tag", game.mode_name || game.mode || "?"), mapCell,
+                    gameTime(game), el("span", "tag", game.mode_name || game.mode || "?"), mapCell,
                     resultCell,
                     cell(line ? `${line.final_kills}` : (game.self_final_kills ?? "-"), "num"),
                     cell(game.player_count, "num"), cell(flagged, "num"), cell(game.tagged_count ? n(game.tagged_count) : "-", "num"),

@@ -16,7 +16,7 @@
                     You're the super admin: you can manage every account, including other admins.
                 {% else %}
                     Admins can disable or delete normal accounts and fix or delete games. Only the super admin
-                    ({{ super_admin or "the account in the server's .env" }}) can remove, disable or delete another admin,
+                    ({{ super_admin or "the account in the server's .env" }}) can make someone an admin, remove, disable or delete another admin,
                     and upload or change mod versions.
                 {% endif %}
             </p>
@@ -115,7 +115,7 @@
                                 </td>
                                 <td class="row-actions">
                                     {% set can_manage = u.username != me and not u.super and (not u.admin or me_super) %}
-                                    {% if not u.admin and not u.disabled %}
+                                    {% if not u.admin and not u.disabled and me_super %}
                                         {{ action_button(u, "make-admin", "Make admin") }}
                                     {% elif u.admin and not u.super and me_super and u.username != me %}
                                         {{ action_button(u, "remove-admin", "Remove admin") }}
@@ -233,7 +233,6 @@
             "remove anyone's blacklist tags, not just their own",
             "edit or delete anyone's games",
             "disable or delete normal accounts",
-            "make other people admins",
             "see this page: every account, their Minecraft names and activity",
         ];
         let pending = null;

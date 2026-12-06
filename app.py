@@ -1,6 +1,8 @@
 import datetime
 import hmac
 import json
+
+import matching
 import os
 import re
 import secrets
@@ -49,10 +51,6 @@ UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-?[0-9a-fA-F]{4}-?[0-9a-fA-F]{4}-?[0-9a-fA
 NAME_RE = re.compile(r"^[A-Za-z0-9_]{1,16}$")
 SKIN_HASH_RE = re.compile(r"^[0-9a-fA-F]{16,128}$")
 BACKFILL_INTERVAL = 60 * 60  # seconds between retries for players with no uuid yet
-DUPLICATE_WINDOW = 120  # seconds: same server + starts this close = the same game submitted by two people
-# without a matching server (the mod sent none, or a stale one) or with a sender's pc clock off: mostly the same lobby
-# within this many seconds is the same game too
-SAME_LOBBY_WINDOW = 15 * 60
 
 
 def own_copy(alias: str = "g") -> str:
@@ -166,6 +164,43 @@ def to_ms(sql_time: str | None) -> int | None:
         return None
     dt = datetime.datetime.strptime(sql_time, "%Y-%m-%d %H:%M:%S").replace(tzinfo=datetime.timezone.utc)
     return int(dt.timestamp() * 1000)
+
+
+CLOCK_STEP = 15 * 60  # pc clocks that are off are nearly always off by whole hours or quarter hours (time zone / summer time)
+
+
+def clock_shift(seconds: float) -> int:
+    """how far to move a pc clock's times: whole quarter hours when it's within 3 minutes of one, else as measured"""
+    q = round(seconds / CLOCK_STEP) * CLOCK_STEP
+    return int(q) if abs(seconds - q) <= 180 else int(round(seconds))
+
+
+def shift_sql(sql_time: str | None, seconds: int) -> str | None:
+    if not sql_time:
+        return sql_time
+    return (datetime.datetime.strptime(sql_time, "%Y-%m-%d %H:%M:%S")
+            + datetime.timedelta(seconds=seconds)).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def clock_error(started_at, ended_at, now: str, sent_at=None) -> int:
+    """
+    seconds to add to a game's times because the sender's pc clock was off: from "sentAt" (the mod's clock when it
+    sent it) for a game sent within 6 hours of its end by that clock (sent live: the clock was the same then; an old
+    game the mod backfills may have been recorded before the clock went wrong, or after it was fixed), else only when
+    the game would have ended in the future (the clock ran ahead). 0 when fine
+    """
+    now_dt = datetime.datetime.strptime(now, "%Y-%m-%d %H:%M:%S")
+    latest = max(t for t in (started_at, ended_at) if t)
+    if sent_at:
+        sent = datetime.datetime.strptime(sent_at, "%Y-%m-%d %H:%M:%S")
+        if (sent - datetime.datetime.strptime(latest, "%Y-%m-%d %H:%M:%S")).total_seconds() <= 6 * 3600:
+            off = (now_dt - sent).total_seconds()
+            return clock_shift(off) if abs(off) > 90 else 0
+    ahead = (datetime.datetime.strptime(latest, "%Y-%m-%d %H:%M:%S") - now_dt).total_seconds()
+    if ahead <= 120:
+        return 0
+    shift = -clock_shift(ahead)
+    return shift if ahead + shift <= 120 else -int(round(ahead))
 
 
 def now_sql() -> str:
@@ -773,8 +808,8 @@ def admin_log(message: str) -> None:
 @login_required
 def set_admin():
     """
-    body {"username", "admin": bool}: website admins only. any admin can make someone an admin; only the super admin
-    can take admin rights away (from anyone but themselves)
+    body {"username", "admin": bool}: the super admin only, both to make someone an admin and to take it away (from
+    anyone but themselves)
     """
     data = json_body() or {}
     row, error = admin_target(data)
@@ -785,11 +820,10 @@ def set_admin():
         return fail("admin must be true or false")
     if make and row["disabled"]:
         return fail("that account is disabled, enable it first")
-    if not make:
-        if is_super_admin(row["username"]):
-            return fail("the super admin is always an admin")
-        if not is_super_admin(g.user):
-            return fail("only the super admin can remove an admin", 403)
+    if not is_super_admin(g.user):
+        return fail(f"only the super admin can {'make someone an admin' if make else 'remove an admin'}", 403)
+    if not make and is_super_admin(row["username"]):
+        return fail("the super admin is always an admin")
     db().execute("UPDATE user SET admin = ? WHERE username = ?", (int(make), row["username"]))
     db().commit()
     admin_log(f"{'made' if make else 'removed'} {row['username']} {'an admin' if make else 'as admin'}")
@@ -1767,7 +1801,7 @@ def player_info(user: str, uuid: str | None) -> dict:
 
     who, key = ("gp.uuid = ?", uuid) if uuid else ("gp.username = ?", user)
     games_rows = [dict(r) for r in con.execute(f"""
-        SELECT g.id, g.timestamp, g.mode, g.mode_name, g.map, g.submitted_by, g.submitter_name, g.duration, g.result, g.my_team,
+        SELECT g.id, g.timestamp, g.started_at, g.ended_at, g.mode, g.mode_name, g.map, g.submitted_by, g.submitter_name, g.duration, g.result, g.my_team,
                g.player_count, gp.username, gp.team, gp.nick, gp.star, gp.fkdr, gp.final_kills, gp.final_deaths,
                gp.kills, gp.deaths, gp.beds_broken, gp.bed_lost, gp.won, gp.self, gp.tags, gp.times_met_before
         FROM game_player gp JOIN game g ON g.id = gp.game
@@ -1989,20 +2023,108 @@ REPEATABLE_EVENTS = {
 }
 
 
+REPEAT_WINDOW = 4  # seconds: the same kill or death this close is a repeat (respawning takes 5)
+
+
 def split_repeats(events: list) -> tuple[list, list]:
-    """(events without repeated lines, the repeats taken out)"""
+    """
+    (events without repeated lines, the repeats taken out). a line seen again (a chat mod re-sending chat, or the mod's
+    own bug that handled every line twice) is a repeat when it can't happen twice: the same player's final kill or the
+    same team's broken bed at any time (each happens once a game), the same kill or death within REPEAT_WINDOW
+    """
     kept, repeats, last = [], [], {}
     for e in events:
         if isinstance(e, dict) and e.get("type") in REPEATABLE_EVENTS:
-            key = (e["type"], *(str(e.get(f) or "").lower() for f in ("player", "by", "team")))
+            low = lambda f: str(e.get(f) or "").lower()
+            if e["type"] == "FINAL_KILL" and e.get("player"):
+                key, window = ("FINAL_KILL", low("player")), None
+            elif e["type"] == "BED_BROKEN" and e.get("team"):
+                key, window = ("BED_BROKEN", low("team")), None
+            else:
+                key, window = (e["type"], low("player"), low("by"), low("team")), REPEAT_WINDOW
             t = as_int(e.get("t"))
-            if t is not None and key in last and 0 <= t - last[key] <= 1:
+            if t is not None and key in last and (window is None or 0 <= t - last[key] <= window):
                 repeats.append(e)
                 continue
             if t is not None:
                 last[key] = t
         kept.append(e)
     return kept, repeats
+
+
+COUNT_COLUMNS = ("final_kills", "final_deaths", "kills", "deaths", "beds_broken")
+
+
+def timeline_counts(events, added_only: bool = False) -> dict:
+    """
+    each player's counts (lowercased name -> column -> n) from a timeline, as the mod counts them. added_only: only
+    what the server added (lines filled in from other copies, killers another copy recognised)
+    """
+    out = {}
+    for e in events or []:
+        if not isinstance(e, dict):
+            continue
+        for field, column in REPEATABLE_EVENTS.get(e.get("type"), ()):
+            if not e.get(field):
+                continue
+            if added_only and not (e.get("filled_from") or (e.get("killer_from") and field == "by")):
+                continue
+            c = out.setdefault(str(e[field]).lower(), {})
+            c[column] = c.get(column, 0) + 1
+    return out
+
+
+def impossible_counts(players: list[dict]) -> bool:
+    """counts no game allows: final-killed twice, more beds than other teams, more final kills than opponents"""
+    teams = {str(p.get("team") or "").lower() for p in players if p.get("team")}
+    for p in players:
+        if (p.get("final_deaths") or 0) > 1:
+            return True
+        if teams and (p.get("beds_broken") or 0) > max(len(teams) - 1, 1):
+            return True
+        if p.get("team"):
+            opponents = sum(1 for o in players if o.get("team") and str(o["team"]).lower() != str(p["team"]).lower())
+            if opponents and (p.get("final_kills") or 0) > opponents:
+                return True
+    return False
+
+
+def recount_copy(con, game_id: str) -> str | None:
+    """
+    a copy whose counts don't fit its own timeline gets them from the timeline: every count exactly double (the mod's
+    bug that handled every line twice), or counts no game allows when the timeline's are fine. not a copy an admin
+    edited, nor one without a timeline. returns why it was recounted, or None. doesn't commit
+    """
+    row = con.execute("SELECT data, edited_by FROM game WHERE id = ?", (game_id,)).fetchone()
+    if row is None or row["edited_by"]:
+        return None
+    try:
+        data = json.loads(row["data"] or "{}")
+    except ValueError:
+        return None
+    tl = timeline_counts(data.get("events"))
+    if not tl:
+        return None
+    players = [dict(r) for r in con.execute(f"SELECT username, team, {', '.join(COUNT_COLUMNS)} FROM game_player WHERE game = ?",
+                                            (game_id,))]
+    added = timeline_counts(data.get("events"), added_only=True)
+    want = lambda p, c: tl.get(p["username"].lower(), {}).get(c, 0)
+    extra = lambda p, c: added.get(p["username"].lower(), {}).get(c, 0)
+    # the mod's own counts (without what the server filled in) against the mod's own lines
+    own = lambda p, c: (p[c] or 0) - extra(p, c)
+    if sum(own(p, c) for p in players for c in COUNT_COLUMNS) > 0 and all(
+            own(p, c) == 2 * (want(p, c) - extra(p, c)) for p in players for c in COUNT_COLUMNS):
+        why = "doubled"
+    elif impossible_counts(players) and not impossible_counts([{**p, **{c: want(p, c) for c in COUNT_COLUMNS}} for p in players]):
+        why = "impossible"
+    else:
+        return None
+    for p in players:
+        con.execute(f"UPDATE game_player SET {', '.join(f'{c} = ?' for c in COUNT_COLUMNS)} WHERE game = ? AND username = ?",
+                    [*(want(p, c) for c in COUNT_COLUMNS), game_id, p["username"]])
+    data["recounted"] = why
+    con.execute("UPDATE game SET data = ? WHERE id = ?", (json.dumps(data), game_id))
+    return why
 
 
 def undo_repeats(con, game_id: str, repeats: list) -> None:
@@ -2015,8 +2137,11 @@ def undo_repeats(con, game_id: str, repeats: list) -> None:
                             (game_id, str(name)))
 
 
-def clean_stored_repeats(con) -> None:
-    """one time: takes repeated chat lines out of the games sent before the server did it on arrival"""
+def clean_stored_repeats(con, refresh: bool = True) -> None:
+    """
+    one time: takes repeated chat lines out of the games sent before the server did it on arrival. refresh: compare
+    the copies again after (not when the caller does it later)
+    """
     roots = set()
     for game_id, data, edited, root in con.execute("SELECT id, data, edited_by, COALESCE(duplicate_of, id) FROM game").fetchall():
         try:
@@ -2027,11 +2152,12 @@ def clean_stored_repeats(con) -> None:
         if not repeats:
             continue
         extra["events"] = kept
-        con.execute("UPDATE game SET data = ?, repeats_removed = ? WHERE id = ?", (json.dumps(extra), len(repeats), game_id))
+        con.execute("UPDATE game SET data = ?, repeats_removed = COALESCE(repeats_removed, 0) + ? WHERE id = ?",
+                    (json.dumps(extra), len(repeats), game_id))
         if not edited:  # an admin already fixed this one's numbers by hand
             undo_repeats(con, game_id, repeats)
         roots.add(root)
-    for root in roots:
+    for root in roots if refresh else ():
         refresh_conflicts(con, root)
     if roots:
         print(f"[startup] removed repeated chat lines from {len(roots)} games", flush=True)
@@ -2062,6 +2188,13 @@ def parse_game(data) -> tuple[dict | None, object]:
         return None, fail("startedAt / endedAt must be unix time (ms or s) or iso 8601")
     if started_at is None:
         return None, fail("startedAt is required")
+    try:
+        sent_at = parse_time(first(data, "sentAt", "sent_at"))
+    except (ValueError, TypeError, OverflowError, OSError):
+        sent_at = None
+    shift = clock_error(started_at, ended_at, now_sql(), sent_at)
+    if shift:  # the sender's pc clock was off (wrong time zone / summer time): their times moved onto the real clock
+        started_at, ended_at = shift_sql(started_at, shift), shift_sql(ended_at, shift)
 
     result = str(data.get("result") or "UNKNOWN").upper()
     if result not in GAME_RESULTS:
@@ -2072,7 +2205,7 @@ def parse_game(data) -> tuple[dict | None, object]:
     mode = clamp_str(data.get("mode"))
     self_entry = next((p for p in players if as_bool(p.get("self"))), None)
     return {
-        "id": clamp_str(data.get("id"), 64), "players": players, "repeats": repeats,
+        "id": clamp_str(data.get("id"), 64), "players": players, "repeats": repeats, "events": events,
         "columns": {
             "timestamp": ended_at or started_at, "started_at": started_at, "ended_at": ended_at, "duration": duration,
             "server": clamp_str(data.get("server")), "mode": mode,
@@ -2084,7 +2217,8 @@ def parse_game(data) -> tuple[dict | None, object]:
             "replay_command": clamp_str(first(data, "replayCommand", "replay_command"), 128),
             "submitter_name": clamp_str(self_entry.get("name")) if self_entry else None,
             "submitter_uuid": clean_uuid(self_entry.get("uuid")) if self_entry else None,
-            "data": json.dumps({"events": events, **({"missed": missed} if missed else {})}),
+            "data": json.dumps({"events": events, **({"missed": missed} if missed else {}),
+                                **({"clock_shift": shift} if shift else {})}),
             "repeats_removed": len(repeats) or None, "partial": int(partial),
             # the mod says it was a private game: kept, but hidden and left out of stats
             "private": int(bool(as_bool(first(data, "privateGame", "private")))),
@@ -2094,8 +2228,8 @@ def parse_game(data) -> tuple[dict | None, object]:
 
 def store_game_players(cur, game_id: str, players: list, stats_at: str, duplicate_of, seen: set = frozenset()) -> None:
     """
-    a game's player rows, plus the stats, skins and denicks they carry. seen: names (lowercased) this copy already
-    stored, whose skins aren't counted again
+    a game's player rows, plus the stats, skins and denicks they carry. seen: names (lowercased) the game's other
+    copies (or this copy, sent before) already stored: their skins and denicks aren't counted again
     """
     for p in players:
         name = p.get("name") or p.get("username")
@@ -2128,10 +2262,10 @@ def store_game_players(cur, game_id: str, players: list, stats_at: str, duplicat
               denick["uuid"] if denick else None, denick["name"] if denick else None,
               denick["source"] if denick else None,
               None if not denick or denick["confirmed"] is None else int(denick["confirmed"])))
-        if denick and duplicate_of is None:
+        if denick and name.lower() not in seen:
             record_denick(cur, name, denick, stats_at, f"game:{g.user}")
 
-        if duplicate_of is None and name.lower() not in seen:  # skins of a game sent twice are only counted once
+        if name.lower() not in seen:  # skins of a game sent twice are only counted once
             store_player_stats(cur, p, stats_at, f"game:{game_id}", flat=False)
         elif uuid and not nick:
             record_stats(cur, uuid, name, stats, stats_at, f"game:{game_id}")
@@ -2164,16 +2298,23 @@ def add_game():
 
     cols = game["columns"]
     # the same game sent by a teammate who also runs the mod: kept, but linked and left out of trends
-    duplicate_of = find_same_game(con, cols["server"], cols["started_at"], cols["map"],
-                                  [p.get("name") or p.get("username") for p in game["players"]], g.user)
+    duplicate_of = find_same_game(con, matching.copy_info(
+        id=game_id, started_at=cols["started_at"], ended_at=cols["ended_at"], server=cols["server"], map=cols["map"],
+        mode=cols["mode"], data=json.loads(cols["data"]), senders=[g.user],
+        names=[p.get("name") or p.get("username") for p in game["players"]]))
     row = {"id": game_id, **cols, "submitted_by": g.user, "duplicate_of": duplicate_of}
     cur = con.cursor()
     try:
         cur.execute(f"INSERT INTO game ({', '.join(row)}) VALUES ({', '.join('?' * len(row))})", list(row.values()))
-        store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of)
+        seen = set() if duplicate_of is None else {x[0].lower() for x in con.execute(
+            "SELECT username FROM game_player WHERE game IN (SELECT id FROM game WHERE id = ? OR duplicate_of = ?)",
+            (duplicate_of, duplicate_of))}
+        store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of, seen)
         undo_repeats(con, game_id, game["repeats"])
+        recount_copy(con, game_id)
         sync_private(con, game_id)
         if duplicate_of is not None:
+            align_clocks(con, game_id, duplicate_of)
             refresh_conflicts(con, duplicate_of)
         con.commit()
     except sqlite3.Error as e:
@@ -2206,13 +2347,16 @@ def update_game():
         return fail("that game was sent by another account", 403)
 
     cols = game["columns"]
-    seen = {r[0].lower() for r in con.execute("SELECT username FROM game_player WHERE game = ?", (game_id,))}
+    group = row["duplicate_of"] or game_id
+    seen = {r[0].lower() for r in con.execute(  # this copy's players and its other copies': skins already counted
+        "SELECT username FROM game_player WHERE game IN (SELECT id FROM game WHERE id = ? OR duplicate_of = ?)", (group, group))}
     duplicate_of = row["duplicate_of"]
     has_copies = con.execute("SELECT 1 FROM game WHERE duplicate_of = ?", (game_id,)).fetchone() is not None
     if duplicate_of is None and not has_copies:  # the longer player list may now match someone else's copy
-        duplicate_of = find_same_game(con, cols["server"], cols["started_at"], cols["map"],
-                                      [p.get("name") or p.get("username") for p in game["players"]], g.user,
-                                      exclude=game_id)
+        duplicate_of = find_same_game(con, matching.copy_info(
+            id=game_id, started_at=cols["started_at"], ended_at=cols["ended_at"], server=cols["server"], map=cols["map"],
+            mode=cols["mode"], data=json.loads(cols["data"]), senders=[g.user],
+            names=[p.get("name") or p.get("username") for p in game["players"]]), exclude=game_id)
     # the mod's numbers replace whatever was filled in or edited on the old record (a game marked private stays so)
     fields = {**cols, "private": cols["private"] or con.execute("SELECT private FROM game WHERE id = ?", (game_id,)).fetchone()[0], "duplicate_of": duplicate_of, "filled_lines": None, "filled_from": None, "conflicts": None,
               "edited_by": None, "edited_at": None}
@@ -2222,7 +2366,10 @@ def update_game():
         cur.execute("DELETE FROM game_player WHERE game = ?", (game_id,))
         store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of, seen)
         undo_repeats(con, game_id, game["repeats"])
+        recount_copy(con, game_id)
         sync_private(con, game_id)
+        if duplicate_of is not None:
+            align_clocks(con, game_id, duplicate_of)
         refresh_conflicts(con, game_id)
         con.commit()
     except sqlite3.Error as e:
@@ -2321,7 +2468,7 @@ def game_conflicts(con, game_id) -> dict | None:
                           "values": [{"game": c["game"], "user": c["user"], "name": c["name"], "value": v} for c, v in pairs]})
 
     winners = [(c, c["winning_team"]) for c in copies]
-    if len({w for _, w in winners if w}) > 1:
+    if len({w.strip().lower() for _, w in winners if w}) > 1:
         entry(None, "winning team", winners)
 
     names = {}
@@ -2335,7 +2482,7 @@ def game_conflicts(con, game_id) -> dict | None:
             only_in.setdefault(", ".join(c["user"] for c, _ in present), []).append(name)
         if len(present) < 2:
             continue
-        if len({p["team"] for _, p in present if p["team"]}) > 1:
+        if len({p["team"].strip().lower() for _, p in present if p["team"]}) > 1:
             entry(name, "team", [(c, p["team"]) for c, p in present])
         if len({bool(p["won"]) for _, p in present if p["won"] is not None}) > 1:
             entry(name, "won", [(c, None if p["won"] is None else bool(p["won"])) for c, p in present])
@@ -2377,10 +2524,7 @@ def same_line(a: dict, b: dict) -> bool:
     return {ta, tb} <= {"KILL", "DEATH"} and victim(a) == victim(b) and abs((as_int(a.get("t")) or 0) - (as_int(b.get("t")) or 0)) <= 2
 
 
-def joined_late(data: dict) -> bool:
-    """a record that started after the game did (the mod sends "missed": [{"to": 0}]), not yet lined up with the game"""
-    return "aligned_by" not in data and any(isinstance(m, dict) and m.get("from") is None and m.get("to") == 0
-                                            for m in data.get("missed") or [])
+joined_late = matching.joined_late  # a record that started after the game did ("missed": [{"to": 0}]), not lined up yet
 
 
 def align_late_copy(con, copy: dict, source: dict) -> None:
@@ -2421,19 +2565,22 @@ def fill_missed_time(con, root: str) -> None:
     game whose sender missed part of it (left before the end, disconnected and came back, or sent
     "partial" / "missed") get the lines they missed from a complete copy (the first one with the game's end, not
     partial): the kills, finals, deaths and broken beds the complete copy has in that time and this one doesn't, with
-    the counts, broken beds and eliminations they add. added lines carry "filled_from". the sender's own result is
-    left alone. doesn't commit
+    the counts, broken beds and eliminations they add. a sender who dropped out and came back (another copy has
+    "<them> disconnected." and "reconnected.") gets that time from the copy that saw it. added lines carry
+    "filled_from". who won is settled after, in settle_outcome. doesn't commit
     """
     copies = []
-    for r in con.execute("SELECT id, partial, started_at, data FROM game WHERE id = ? OR duplicate_of = ? ORDER BY rowid",
-                         (root, root)):
+    for r in con.execute("SELECT id, partial, started_at, submitter_name, data FROM game WHERE id = ? OR duplicate_of = ? "
+                         "ORDER BY rowid", (root, root)):
         try:
             data = json.loads(r["data"] or "{}")
         except ValueError:
             continue
         events = [e for e in data.get("events") or [] if isinstance(e, dict)]
+        me = r["submitter_name"] or (con.execute("SELECT username FROM game_player WHERE game = ? AND self = 1",
+                                                 (r["id"],)).fetchone() or [None])[0]
         copies.append({"id": r["id"], "partial": bool(r["partial"]), "data": data, "events": events,
-                       "started_at": r["started_at"],
+                       "started_at": r["started_at"], "me": str(me or "").lower(),
                        "complete": not r["partial"] and any(e.get("type") == "GAME_END" for e in events)})
     complete = next((c for c in copies if c["complete"]), None)
     if complete is not None:
@@ -2462,30 +2609,45 @@ def fill_missed_time(con, root: str) -> None:
             con.execute("UPDATE game SET data = ?, filled_lines = COALESCE(filled_lines, 0) + ? WHERE id = ?",
                         (json.dumps(c["data"]), named, c["id"]))
 
-    source = complete
-    if source is None:
-        return
     for c in copies:
-        if c["complete"]:
-            continue
-        # the time this copy is missing: what the mod said, else everything after its last line (it left / was cut off)
-        missed = c["data"].get("missed") or []
-        if missed:
-            windows = [(m.get("from") if m.get("from") is not None else -10 ** 9,
-                        m.get("to") if m.get("to") is not None else 10 ** 9) for m in missed if isinstance(m, dict)]
-        elif c["partial"]:
-            windows = [(-10 ** 9, 10 ** 9)]
-        else:
-            last = max((as_int(e.get("t")) or 0 for e in c["events"]), default=-10 ** 9)
-            windows = [(last - 2, 10 ** 9)]
-        added = []
-        for e in source["events"]:
-            if e.get("type") not in REPEATABLE_EVENTS or e.get("filled_from"):
-                continue
-            t = as_int(e.get("t")) or 0
-            if not any(lo <= t <= hi for lo, hi in windows) or any(same_line(e, x) for x in c["events"] + added):
-                continue
-            added.append({**e, "filled_from": source["id"]})
+        # (the copy to take lines from, the times this copy missed)
+        jobs = []
+        if not c["complete"] and complete is not None:
+            # what the mod said it missed, else everything after its last line (it left / was cut off)
+            missed = c["data"].get("missed") or []
+            if missed:
+                windows = [(m.get("from") if m.get("from") is not None else -10 ** 9,
+                            m.get("to") if m.get("to") is not None else 10 ** 9) for m in missed if isinstance(m, dict)]
+            elif c["partial"]:
+                windows = [(-10 ** 9, 10 ** 9)]
+            else:
+                last = max((as_int(e.get("t")) or 0 for e in c["events"]), default=-10 ** 9)
+                windows = [(last - 2, 10 ** 9)]
+            jobs.append((complete, windows))
+        if c["me"] and not c["data"].get("missed"):
+            # the sender dropped out and came back: another copy saw "<them> disconnected." then "reconnected."
+            for o in copies:
+                if o is c:
+                    continue
+                gone = None
+                for e in sorted(o["events"], key=lambda e: as_int(e.get("t")) or 0):
+                    if str(e.get("player") or "").lower() != c["me"]:
+                        continue
+                    if e.get("type") == "DISCONNECT":
+                        gone = as_int(e.get("t")) or 0
+                    elif e.get("type") == "RECONNECT" and gone is not None:
+                        jobs.append((o, [(gone, as_int(e.get("t")) or 0)]))
+                        gone = None
+        added, sources = [], []
+        for source, windows in jobs:
+            for e in source["events"]:
+                if e.get("type") not in REPEATABLE_EVENTS or e.get("filled_from"):
+                    continue
+                t = as_int(e.get("t")) or 0
+                if not any(lo <= t <= hi for lo, hi in windows) or any(same_line(e, x) for x in c["events"] + added):
+                    continue
+                added.append({**e, "filled_from": source["id"]})
+                sources.append(source["id"])
         if not added:
             continue
         for e in added:
@@ -2501,9 +2663,83 @@ def fill_missed_time(con, root: str) -> None:
                 con.execute("UPDATE game_player SET bed_lost = 1, bed_lost_at = ?, bed_lost_by = ? "
                             "WHERE game = ? AND team = ? COLLATE NOCASE AND COALESCE(bed_lost, 0) = 0",
                             (t, e.get("by"), c["id"], str(e["team"])))
-        c["data"]["events"] = sorted(c["events"] + added, key=lambda e: as_int(e.get("t")) or 0)
+        c["data"]["events"] = c["events"] = sorted(c["events"] + added, key=lambda e: as_int(e.get("t")) or 0)
         con.execute("UPDATE game SET data = ?, filled_lines = COALESCE(filled_lines, 0) + ?, filled_from = ? WHERE id = ?",
-                    (json.dumps(c["data"]), len(added), source["id"], c["id"]))
+                    (json.dumps(c["data"]), len(added), max(set(sources), key=sources.count), c["id"]))
+
+
+def settle_outcome(con, root: str) -> None:
+    """
+    makes the copies of a game agree on who won. the winning team is, in order: the team of a copy that saw VICTORY,
+    else what the complete copies (the game's end, not partial) say, else what any copy says; left alone when copies
+    at the same level name different teams, or when that team was eliminated in some copy. then in every copy (but
+    ones an admin edited by hand): a player's team is filled in when another copy knew it, each player with a team
+    won if it's the winning team, the winning team is set, and the sender's result follows their team: a sender who
+    left early or missed the end wins when their team did. "result_was" in the data keeps what the mod had said.
+    doesn't commit
+    """
+    low = lambda v: str(v or "").strip().lower()
+    copies = []
+    for r in con.execute("SELECT id, result, my_team, winning_team, edited_by, partial, data FROM game "
+                         "WHERE id = ? OR duplicate_of = ? ORDER BY rowid", (root, root)):
+        try:
+            data = json.loads(r["data"] or "{}")
+        except ValueError:
+            continue
+        events = [e for e in data.get("events") or [] if isinstance(e, dict)]
+        players = [dict(x) for x in con.execute("SELECT username, team, won, self FROM game_player WHERE game = ?", (r["id"],))]
+        copies.append({**dict(r), "data": data, "events": events, "players": players,
+                       "complete": not r["partial"] and any(e.get("type") == "GAME_END" for e in events)})
+    if len(copies) < 2:
+        return
+
+    spelled = {}  # lowercased team -> as a copy wrote it
+    for c in copies:
+        for t in [c["my_team"], c["winning_team"], *(x["team"] for x in c["players"])]:
+            if t:
+                spelled.setdefault(low(t), t)
+    team_of = lambda c: c["my_team"] or next((x["team"] for x in c["players"] if x["self"] and x["team"]), None)
+    eliminated = {low(e.get("team")) for c in copies for e in c["events"]
+                  if e.get("type") == "TEAM_ELIMINATED" and e.get("team")}
+    winner = None
+    for options in ({low(team_of(c)) for c in copies if c["result"] == "WIN" and team_of(c) and "result_was" not in c["data"]},
+                    {low(c["winning_team"]) for c in copies if c["complete"] and c["winning_team"]},
+                    {low(c["winning_team"]) for c in copies if c["winning_team"]}):
+        if len(options) > 1:
+            return  # copies say different teams won: a real conflict, left for an admin
+        if options:
+            winner = next(iter(options))
+            break
+    if winner is None or winner in eliminated:
+        return
+
+    known_team = {}  # player -> their team, when every copy that knows it agrees
+    for c in copies:
+        for x in c["players"]:
+            if x["team"]:
+                known_team.setdefault(x["username"].lower(), set()).add(low(x["team"]))
+    for c in copies:
+        if c["edited_by"]:
+            continue
+        for x in c["players"]:
+            team = x["team"]
+            if not team and len(known_team.get(x["username"].lower(), ())) == 1:
+                team = spelled[next(iter(known_team[x["username"].lower()]))]
+                con.execute("UPDATE game_player SET team = ? WHERE game = ? AND username = ?", (team, c["id"], x["username"]))
+                x["team"] = team
+            if team and x["won"] != int(low(team) == winner):
+                con.execute("UPDATE game_player SET won = ? WHERE game = ? AND username = ?",
+                            (int(low(team) == winner), c["id"], x["username"]))
+        if low(c["winning_team"]) != winner:
+            con.execute("UPDATE game SET winning_team = ? WHERE id = ?", (spelled[winner], c["id"]))
+        mine = team_of(c)
+        if mine:
+            result = "WIN" if low(mine) == winner else "LOSS"
+            if result != c["result"]:
+                c["data"].setdefault("result_was", c["result"])
+                con.execute("UPDATE game SET result = ?, data = ? WHERE id = ?", (result, json.dumps(c["data"]), c["id"]))
+            if not c["my_team"]:
+                con.execute("UPDATE game SET my_team = ? WHERE id = ?", (mine, c["id"]))
 
 
 def refresh_conflicts(con, game_id) -> None:
@@ -2513,7 +2749,9 @@ def refresh_conflicts(con, game_id) -> None:
     """
     row = con.execute("SELECT COALESCE(duplicate_of, id) FROM game WHERE id = ?", (game_id,)).fetchone()
     if row is not None:
-        fill_missed_time(con, row[0])
+        root = lead_copy(con, row[0])
+        fill_missed_time(con, root)
+        settle_outcome(con, root)
     info = game_conflicts(con, game_id)
     if info is None:
         con.execute("UPDATE game SET conflicts = NULL WHERE id = ?", (game_id,))
@@ -2563,6 +2801,150 @@ def delete_game():
         return fail(f"could not delete the game: {e}", 500)
     admin_log(f"deleted game {game_id} ({row['mode_name']} {row['map']} {row['started_at']}, sent by {row['submitted_by']})")
     return jsonify({"success": True, "id": game_id}), 200
+
+
+def unfill_copy(con, game_id: str) -> None:
+    """takes out what other copies filled into this one (lines and killers), with the counts they added. doesn't commit"""
+    row = con.execute("SELECT data FROM game WHERE id = ?", (game_id,)).fetchone()
+    try:
+        data = json.loads(row["data"] or "{}") if row else {}
+    except ValueError:
+        return
+    kept = []
+    for e in data.get("events") or []:
+        if not isinstance(e, dict):
+            continue
+        if e.get("filled_from"):
+            for field, column in REPEATABLE_EVENTS.get(e.get("type"), ()):
+                if e.get(field):
+                    con.execute(f"UPDATE game_player SET {column} = MAX({column} - 1, 0) WHERE game = ? AND username = ?",
+                                (game_id, str(e[field])))
+            continue
+        if e.get("killer_from"):
+            column = "final_kills" if e.get("type") == "FINAL_KILL" else "kills"
+            con.execute(f"UPDATE game_player SET {column} = MAX({column} - 1, 0) WHERE game = ? AND username = ?",
+                        (game_id, str(e.get("by"))))
+            e = {k: v for k, v in e.items() if k not in ("by", "killer_from")}
+            if e.get("type") == "KILL":
+                e["type"] = "DEATH"
+        kept.append(e)
+    data["events"] = kept
+    con.execute("UPDATE game SET data = ?, filled_lines = NULL, filled_from = NULL, conflicts = NULL WHERE id = ?",
+                (json.dumps(data), game_id))
+
+
+@app.route("/games/similar", methods=["POST"])
+@api_auth_required
+def similar_games():
+    """
+    admins only. body {"id"}: other games started within 30 minutes of it that share players with it, most shared
+    first: the ones that may be the same game sent by someone else but weren't combined
+    """
+    if not is_admin(g.user):
+        return fail("only admins can combine games", 403)
+    con = db()
+    row = con.execute("SELECT id, started_at, COALESCE(duplicate_of, id) AS root FROM game WHERE id = ?",
+                      (str((json_body() or {}).get("id") or ""),)).fetchone()
+    if row is None:
+        return fail("game not found", 404)
+    mine = {r[0].lower() for r in con.execute("SELECT username FROM game_player WHERE game = ?", (row["id"],))}
+    t = datetime.datetime.strptime(row["started_at"], "%Y-%m-%d %H:%M:%S")
+    window = datetime.timedelta(minutes=30)
+    out = []
+    for r in con.execute("""
+        SELECT id, started_at, server, map, mode_name, mode, player_count, private, submitted_by, submitter_name,
+               ABS(strftime('%s', started_at) - strftime('%s', ?)) AS gap
+        FROM game WHERE duplicate_of IS NULL AND id != ? AND started_at BETWEEN ? AND ?
+    """, (row["started_at"], row["root"], (t - window).strftime("%Y-%m-%d %H:%M:%S"),
+          (t + window).strftime("%Y-%m-%d %H:%M:%S"))):
+        theirs = {x[0].lower() for x in con.execute("SELECT username FROM game_player WHERE game = ?", (r["id"],))}
+        shared = len(mine & theirs)
+        if shared:
+            out.append({**dict(r), "shared": shared})
+    out.sort(key=lambda x: (-x["shared"], x["gap"]))
+    out = out[:15]
+    senders = game_submitters(con, [x["id"] for x in out])
+    for x in out:
+        x["submitters"] = senders.get(x["id"], [])
+    return jsonify({"success": True, "games": out}), 200
+
+
+@app.route("/games/combine", methods=["POST"])
+@api_auth_required
+def combine_games():
+    """
+    admins only. body {"id", "with"}: these are the same game, sent by different people. every copy of both becomes
+    one game (the copy stored first leads), then copies fill in each other's missed time and are compared again
+    """
+    if not is_admin(g.user):
+        return fail("only admins can combine games", 403)
+    data = json_body() or {}
+    con = db()
+    roots = []
+    for key in ("id", "with"):
+        r = con.execute("SELECT g.rowid, COALESCE(g.duplicate_of, g.id) AS root FROM game g WHERE g.id = ?",
+                        (str(data.get(key) or ""),)).fetchone()
+        if r is None:
+            return fail("game not found", 404)
+        roots.append(con.execute("SELECT rowid, id FROM game WHERE id = ?", (r["root"],)).fetchone())
+    if roots[0]["id"] == roots[1]["id"]:
+        return fail("those are already the same game")
+    lead, other = sorted(roots, key=lambda r: r["rowid"])
+    both = [x[0] for x in con.execute("SELECT submitted_by FROM game WHERE id IN (?, ?) OR duplicate_of IN (?, ?)",
+                                      (lead["id"], other["id"], lead["id"], other["id"]))]
+    twice = sorted({u for u in both if both.count(u) > 1})
+    if twice:
+        return fail(f"{', '.join(twice)} sent both of these, so they're two different games", 400)
+    try:
+        con.execute("UPDATE game SET duplicate_of = ?, conflicts = NULL WHERE id = ? OR duplicate_of = ?",
+                    (lead["id"], other["id"], other["id"]))
+        sync_private(con, lead["id"])
+        refresh_conflicts(con, lead["id"])
+        con.commit()
+    except sqlite3.Error as e:
+        con.rollback()
+        return fail(f"could not combine the games: {e}", 500)
+    admin_log(f"combined game {other['id']} into {lead['id']}")
+    return query_game()
+
+
+@app.route("/games/separate", methods=["POST"])
+@api_auth_required
+def separate_game():
+    """
+    admins only. body {"id"}: this copy isn't the same game as the others it was combined with. it becomes a game of
+    its own (what other copies filled into it is taken out), and the others stay together
+    """
+    if not is_admin(g.user):
+        return fail("only admins can separate games", 403)
+    game_id = str((json_body() or {}).get("id") or "")
+    con = db()
+    row = con.execute("SELECT duplicate_of FROM game WHERE id = ?", (game_id,)).fetchone()
+    if row is None:
+        return fail("game not found", 404)
+    copies = [r[0] for r in con.execute("SELECT id FROM game WHERE duplicate_of = ? ORDER BY rowid", (game_id,))]
+    if row["duplicate_of"] is None and not copies:
+        return fail("that game wasn't combined with any other")
+    try:
+        if copies:  # it led the group: the next copy leads the rest
+            con.execute("UPDATE game SET duplicate_of = NULL WHERE id = ?", (copies[0],))
+            con.execute("UPDATE game SET duplicate_of = ? WHERE duplicate_of = ?", (copies[0], game_id))
+            rest = copies[0]
+        else:
+            con.execute("UPDATE game SET duplicate_of = NULL WHERE id = ?", (game_id,))
+            rest = row["duplicate_of"]
+        unfill_copy(con, game_id)
+        for gid in [g2 for g2 in (rest, *copies) if g2]:
+            if con.execute("SELECT filled_from FROM game WHERE id = ?", (gid,)).fetchone()[0] == game_id:
+                unfill_copy(con, gid)  # what this copy had filled into the others
+        refresh_conflicts(con, rest)
+        refresh_conflicts(con, game_id)
+        con.commit()
+    except sqlite3.Error as e:
+        con.rollback()
+        return fail(f"could not separate the game: {e}", 500)
+    admin_log(f"separated game {game_id} from {rest}")
+    return query_game()
 
 
 GAME_EDIT_TEXT = ("map", "mode_name", "my_team", "winning_team")
@@ -2655,64 +3037,125 @@ def edit_game():
     return query_game()
 
 
-def find_same_game(con, server, started_at, game_map, names, submitter, before_rowid=None,
-                   exclude=None) -> str | None:
-    """
-    the first copy of the game these are from, if someone already sent it: on the same server and started within
-    DUPLICATE_WINDOW, or else (no server, a stale one, a pc clock that's off) mostly the same lobby: at least 60% of the
-    smaller player list and 4 names shared, same map when both know it, started within SAME_LOBBY_WINDOW, and not
-    a game the same person already sent (their next game with the same party). before_rowid: only games stored before.
-    exclude: a game that isn't a match (the one being looked up, when it's already stored)
-    """
-    earlier = (" AND rowid < ?" if before_rowid is not None else "") + (" AND id != ?" if exclude is not None else "")
-    extra = ([before_rowid] if before_rowid is not None else []) + ([exclude] if exclude is not None else [])
-    if server:
-        row = con.execute(f"""
-            SELECT id FROM game WHERE server = ? AND duplicate_of IS NULL
-              AND ABS(strftime('%s', started_at) - strftime('%s', ?)) <= ?{earlier}
-            ORDER BY started_at LIMIT 1
-        """, [server, started_at, DUPLICATE_WINDOW, *extra]).fetchone()
-        if row:
-            return row[0]
+def group_info(con, row) -> dict:
+    """matching.copy_info for a game and its copies: the lead copy's details and timeline, everyone's players and senders"""
+    try:
+        data = json.loads(row["data"] or "{}")
+    except ValueError:
+        data = {}
+    group = (row["id"], row["id"])
+    return matching.copy_info(
+        id=row["id"], started_at=row["started_at"], ended_at=row["ended_at"], server=row["server"], map=row["map"],
+        mode=row["mode"], data=data,
+        names=[x[0] for x in con.execute("SELECT DISTINCT username FROM game_player WHERE game IN "
+                                         "(SELECT id FROM game WHERE id = ? OR duplicate_of = ?)", group)],
+        senders=[x[0] for x in con.execute("SELECT DISTINCT submitted_by FROM game WHERE id = ? OR duplicate_of = ?", group)])
 
-    mine = {str(n).lower() for n in names if is_name(n)}
-    if len(mine) < 4:
+
+def find_same_game(con, me: dict, exclude=None) -> str | None:
+    """
+    the lead copy of the game this copy (a matching.copy_info) is from, if someone else already sent it: the one
+    matching.same_game finds proof for, the strongest when several do. exclude: a game that isn't a match (the copy
+    itself, when it's already stored)
+    """
+    if me["start"] is None:
         return None
-    t = datetime.datetime.strptime(started_at, "%Y-%m-%d %H:%M:%S")
-    window = datetime.timedelta(seconds=SAME_LOBBY_WINDOW)
+    wide = datetime.timedelta(seconds=matching.FAR_WINDOW)
     best = None
-    for r in con.execute(f"""
-        SELECT id, map, ABS(strftime('%s', started_at) - strftime('%s', ?)) AS gap FROM game
-        WHERE duplicate_of IS NULL AND started_at BETWEEN ? AND ?{earlier}
-    """, [started_at, (t - window).strftime("%Y-%m-%d %H:%M:%S"), (t + window).strftime("%Y-%m-%d %H:%M:%S"), *extra]):
-        if game_map and r["map"] and r["map"].lower() != game_map.lower():
-            continue
-        if submitter and con.execute("SELECT 1 FROM game WHERE (id = ? OR duplicate_of = ?) AND submitted_by = ?",
-                                     (r["id"], r["id"], submitter)).fetchone():
-            continue
-        theirs = {x[0].lower() for x in con.execute("SELECT username FROM game_player WHERE game = ?", (r["id"],))}
-        shared = len(mine & theirs)
-        if len(theirs) >= 4 and shared >= max(4, 0.6 * min(len(mine), len(theirs))):
-            if best is None or (shared, -r["gap"]) > best[0]:
-                best = ((shared, -r["gap"]), r["id"])
+    for r in con.execute("""
+        SELECT id, started_at, ended_at, server, map, mode, data FROM game
+        WHERE duplicate_of IS NULL AND id != ? AND started_at BETWEEN ? AND ?
+    """, (exclude or "", (me["start"] - wide).strftime("%Y-%m-%d %H:%M:%S"), (me["start"] + wide).strftime("%Y-%m-%d %H:%M:%S"))):
+        same, _, strength = matching.same_game(me, group_info(con, r))
+        if same and (best is None or strength > best[0]):
+            best = (strength, r["id"])
     return best[1] if best else None
 
 
+def lead_copy(con, root: str) -> str:
+    """
+    makes the most complete copy of a game the one everyone's games and lobby stats use: one that saw the end (not
+    partial), then the one with the most lines of its own (not filled in from others), then the longest, then the first
+    sent. returns its id. doesn't commit
+    """
+    best = None
+    for r in con.execute("SELECT id, partial, duration, data FROM game WHERE id = ? OR duplicate_of = ? ORDER BY rowid",
+                         (root, root)):
+        try:
+            events = [e for e in json.loads(r["data"] or "{}").get("events") or []
+                      if isinstance(e, dict) and not e.get("filled_from")]
+        except ValueError:
+            events = []
+        score = (not r["partial"] and any(e.get("type") == "GAME_END" for e in events),
+                 sum(1 for e in events if e.get("type") in REPEATABLE_EVENTS), r["duration"] or 0)
+        if best is None or score > best[0]:
+            best = (score, r["id"])
+    if best is None or best[1] == root:
+        return root
+    lead = best[1]
+    con.execute("UPDATE game SET duplicate_of = ?, conflicts = NULL WHERE (id = ? OR duplicate_of = ?) AND id != ?",
+                (lead, root, root, lead))
+    con.execute("UPDATE game SET duplicate_of = NULL WHERE id = ?", (lead,))
+    return lead
+
+
+def align_clocks(con, game_id: str, root: str) -> None:
+    """
+    two copies of one game that started far apart (someone's pc clock was off): the copy whose time is more likely
+    wrong is moved onto the other's clock, with all the copies that share its time. the right one is the copy that
+    arrived within 30 minutes of its end and not before it (sent live), else the one not in the future, else the first.
+    doesn't commit
+    """
+    rows = {r["id"]: r for r in con.execute(
+        "SELECT id, started_at, ended_at, received_at, data FROM game WHERE id IN (?, ?)", (game_id, root))}
+    a, b = rows.get(root), rows.get(game_id)
+    if a is None or b is None or not a["started_at"] or not b["started_at"]:
+        return
+    for r in (a, b):  # a copy that started late is lined up by its timeline instead (align_late_copy)
+        try:
+            d = json.loads(r["data"] or "{}")
+        except ValueError:
+            d = {}
+        if matching.joined_late(d) or "aligned_by" in d:
+            return
+    gap = (datetime.datetime.strptime(a["started_at"], "%Y-%m-%d %H:%M:%S")
+           - datetime.datetime.strptime(b["started_at"], "%Y-%m-%d %H:%M:%S")).total_seconds()
+    if abs(gap) <= matching.NEAR_WINDOW:  # clocks close enough: nothing to line up
+        return
+
+    def trust(r):
+        end = r["ended_at"] or r["started_at"]
+        if not r["received_at"]:
+            return 0
+        late = (datetime.datetime.strptime(r["received_at"], "%Y-%m-%d %H:%M:%S")
+                - datetime.datetime.strptime(end, "%Y-%m-%d %H:%M:%S")).total_seconds()
+        return 2 if -120 <= late <= 30 * 60 else 1 if late >= -120 else 0
+    wrong, shift = (b, clock_shift(gap)) if trust(a) >= trust(b) else (a, clock_shift(-gap))
+    try:
+        data = json.loads(wrong["data"] or "{}")
+    except ValueError:
+        data = {}
+    data["clock_shift"] = data.get("clock_shift", 0) + shift
+    con.execute("UPDATE game SET started_at = ?, ended_at = ?, timestamp = ?, data = ? WHERE id = ?",
+                (shift_sql(wrong["started_at"], shift), shift_sql(wrong["ended_at"], shift),
+                 shift_sql(wrong["ended_at"] or wrong["started_at"], shift), json.dumps(data), wrong["id"]))
+
+
 def relink_same_games(con) -> None:
-    """one time: links copies of one game that were stored apart (sent without a server, or a sender's clock off)"""
-    linked, roots = 0, set()
-    for r in con.execute("SELECT rowid, id, server, started_at, map, submitted_by FROM game "
-                         "WHERE duplicate_of IS NULL ORDER BY rowid").fetchall():
-        if con.execute("SELECT duplicate_of FROM game WHERE id = ?", (r["id"],)).fetchone()[0] is not None:
-            continue
-        names = [x[0] for x in con.execute("SELECT username FROM game_player WHERE game = ?", (r["id"],))]
-        match = find_same_game(con, r["server"], r["started_at"], r["map"], names, r["submitted_by"], before_rowid=r["rowid"])
+    """games stored apart that are the same game sent by several people (matching.same_game finds proof): combined"""
+    linked = 0
+    for (game_id,) in con.execute("SELECT id FROM game WHERE duplicate_of IS NULL ORDER BY rowid").fetchall():
+        row = con.execute("SELECT id, started_at, ended_at, server, map, mode, data, duplicate_of FROM game WHERE id = ?",
+                          (game_id,)).fetchone()
+        if row is None or row["duplicate_of"] is not None or not row["started_at"]:
+            continue  # combined into another game earlier in this pass
+        match = find_same_game(con, group_info(con, row), exclude=game_id)
         if match:
-            con.execute("UPDATE game SET duplicate_of = ?, conflicts = NULL WHERE id = ? OR duplicate_of = ?", (match, r["id"], r["id"]))
+            con.execute("UPDATE game SET duplicate_of = ?, conflicts = NULL WHERE id = ? OR duplicate_of = ?",
+                        (match, game_id, game_id))
+            align_clocks(con, game_id, match)
+            refresh_conflicts(con, match)
             linked += 1
-            roots.add(match)
-    for root in roots:
-        refresh_conflicts(con, root)
     if linked:
         print(f"[startup] linked {linked} games that were the same game sent by several people", flush=True)
 
@@ -2905,7 +3348,7 @@ def game_filters(args) -> tuple[str, list]:
 
 
 GAME_SORTS = {
-    "time": "g.timestamp", "duration": "g.duration", "map": "g.map", "mode": "g.mode_name",
+    "time": "COALESCE(g.started_at, g.timestamp)", "duration": "g.duration", "map": "g.map", "mode": "g.mode_name",
     "players": "g.player_count", "submitter": "g.submitted_by", "result": "g.result", "server": "g.server",
     "finals": "self_final_kills", "flagged": "flagged_count", "tagged": "tagged_count",
 }
@@ -2988,6 +3431,9 @@ def query_game():
     game = dict(row)
     extra = json.loads(game.pop("data") or "{}")
     game["events"] = extra.get("events", [])
+    game["result_was"] = extra.get("result_was")  # the sender's result before the copies settled who won
+    game["clock_shift"] = extra.get("clock_shift")  # seconds the sender's times were moved: their pc clock was off
+    game["recounted"] = extra.get("recounted")  # "doubled" / "impossible": counts rebuilt from the timeline
 
     # include blacklist tags and latest stats for anyone in the game
     game["players"] = []
@@ -3748,6 +4194,51 @@ def init_db(path: str = DB_PATH) -> None:
         for (root,) in con.execute("SELECT DISTINCT duplicate_of FROM game WHERE duplicate_of IS NOT NULL").fetchall():
             refresh_conflicts(con, root)
         con.execute("PRAGMA user_version = 3")
+    if con.execute("PRAGMA user_version").fetchone()[0] < 4:
+        # once: games that ended after they arrived (the sender's pc clock ran ahead) moved back onto the real clock
+        fixed = 0
+        for r in con.execute("SELECT id, started_at, ended_at, received_at, data FROM game WHERE received_at IS NOT NULL "
+                             "AND started_at IS NOT NULL").fetchall():
+            shift = clock_error(r["started_at"], r["ended_at"], r["received_at"])
+            if not shift:
+                continue
+            try:
+                data = json.loads(r["data"] or "{}")
+            except ValueError:
+                data = {}
+            data["clock_shift"] = data.get("clock_shift", 0) + shift
+            con.execute("UPDATE game SET started_at = ?, ended_at = ?, timestamp = ?, data = ? WHERE id = ?",
+                        (shift_sql(r["started_at"], shift), shift_sql(r["ended_at"], shift),
+                         shift_sql(r["ended_at"] or r["started_at"], shift), json.dumps(data), r["id"]))
+            fixed += 1
+        if fixed:
+            print(f"[startup] moved {fixed} games dated in the future back onto the real clock", flush=True)
+        # repeated lines by the stricter rules (a final kill / bed seen twice at any time, a kill within 4 seconds),
+        # then copies whose counts are double their timeline or impossible (the mod's double-counting bug)
+        clean_stored_repeats(con, refresh=False)
+        recounted = {}
+        for (game_id,) in con.execute("SELECT id FROM game").fetchall():
+            why = recount_copy(con, game_id)
+            if why:
+                recounted[why] = recounted.get(why, 0) + 1
+        if recounted:
+            print(f"[startup] recounted from their timelines: {recounted.get('doubled', 0)} games with every count doubled, "
+                  f"{recounted.get('impossible', 0)} with impossible counts", flush=True)
+        # once: games that are the same game sent by several people but weren't combined (small private lobbies,
+        # pc clocks more than 2 minutes apart), with the looser matching
+        relink_same_games(con)
+        for (root,) in con.execute("SELECT id FROM game WHERE private = 1 AND duplicate_of IS NULL").fetchall():
+            sync_private(con, root)
+        # and the copies of every game sent by several people agree on who won (a sender who left early wins with
+        # their team), then are compared again
+        roots = con.execute("SELECT DISTINCT duplicate_of FROM game WHERE duplicate_of IS NOT NULL").fetchall()
+        before = con.execute("SELECT COUNT(*) FROM game WHERE conflicts > 0").fetchone()[0]
+        for (root,) in roots:
+            refresh_conflicts(con, root)
+        after = con.execute("SELECT COUNT(*) FROM game WHERE conflicts > 0").fetchone()[0]
+        print(f"[startup] settled who won in {len(roots)} games sent by several people; games whose copies disagree: "
+              f"{before} -> {after}", flush=True)
+        con.execute("PRAGMA user_version = 4")
     for index in ("timestamp", "mode_name", "map", "submitted_by", "server, started_at", "duplicate_of"):
         con.execute(f"CREATE INDEX IF NOT EXISTS game_{index.split(',')[0]} ON game({index})")
 

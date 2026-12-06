@@ -109,6 +109,16 @@ function durationText(seconds) {
 }
 
 // utc "YYYY-MM-DD HH:MM:SS" from the server -> local "Dec 03, 14:05"
+// a game's start time in the viewer's time zone, with when it started and ended (and the zone) on hover
+function gameTime(game) {
+    const span = document.createElement("span");
+    span.textContent = localTime(game.started_at || game.timestamp);
+    const zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+    span.title = `Started ${localTime(game.started_at || game.timestamp, true)}`
+        + (game.ended_at ? `, ended ${localTime(game.ended_at, true)}` : "") + (zone ? ` (your time zone, ${zone})` : "");
+    return span;
+}
+
 function localTime(sql, withYear = false) {
     if (!sql) return "-";
     const d = new Date(sql.replace(" ", "T") + "Z");

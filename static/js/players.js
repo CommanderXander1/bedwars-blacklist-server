@@ -302,7 +302,19 @@ function renderGame(game) {
         const del = el("button", "btn btn-red btn-small", "Delete game");
         del.type = "button";
         del.onclick = () => deleteGame(game);
-        tools.append(edit, del);
+        const combine = el("button", "btn btn-gray btn-small", "Combine");
+        combine.type = "button";
+        combine.title = "Admins: this is the same game as one someone else sent, but they weren't combined";
+        combine.onclick = () => renderCombine(game);
+        tools.append(edit, combine);
+        if ((game.submitters || []).length > 1) {
+            const sep = el("button", "btn btn-gray btn-small", "Separate");
+            sep.type = "button";
+            sep.title = "Admins: this copy was combined with a different game by mistake";
+            sep.onclick = () => separateGame(game);
+            tools.appendChild(sep);
+        }
+        tools.appendChild(del);
         top.appendChild(tools);
     }
     content.appendChild(top);
@@ -320,6 +332,13 @@ function renderGame(game) {
     }
     metaItem("Started", localTime(game.started_at, true));
     metaItem("Length", durationText(game.duration));
+    if (game.clock_shift) {
+        const m = Math.abs(game.clock_shift) / 60, h = Math.floor(m / 60), r = Math.round(m % 60);
+        const amount = [h ? `${h}h` : "", r ? `${r}m` : ""].filter(Boolean).join(" ") || "a little";
+        metaItem("Time corrected", `the sender's PC clock was ${amount} ${game.clock_shift > 0 ? "behind" : "ahead"}`);
+        meta.lastChild.title = "Their computer's clock was off (usually a wrong time zone or summer time setting), so this "
+            + "copy's times were moved onto the real clock, from when it arrived or from the other copies of the game";
+    }
     const senders = game.submitters || [];
     if (senders.length > 1) {
         // sent by several people: each one's side and result; click one to see the game from their side
@@ -353,6 +372,12 @@ function renderGame(game) {
             + "data (the Blacklist toggle, the API key, or Share Data with Server)";
     }
     metaItem("Their team", game.my_team);
+    if (game.result_was && game.result_was !== game.result) {
+        const said = { WIN: "won", LOSS: "lost", UNKNOWN: "unknown" };
+        metaItem("Result", `${said[game.result] || game.result} with their team (their mod said ${said[game.result_was] || game.result_was})`);
+        meta.lastChild.title = "Other people sent this game too and their copies show which team won. This sender's mod "
+            + "didn't see the end (they left early or missed it), so their result follows their team's";
+    }
     metaItem("Server", game.server);
     metaItem("Ended", game.end_reason === "left" ? "left early" : game.end_reason);
     metaItem("Replay", game.replay_command);
@@ -360,6 +385,12 @@ function renderGame(game) {
         metaItem("Fixed", `${game.repeats_removed} repeated chat line${game.repeats_removed === 1 ? "" : "s"} removed`);
         meta.lastChild.title = "The sender's client showed these kill / bed lines twice (usually a chat mod), "
             + "so they were taken out and the counts lowered to match";
+    }
+    if (game.recounted) {
+        metaItem("Fixed", game.recounted === "doubled" ? "every count was doubled, recounted from the timeline"
+                                                       : "impossible counts, recounted from the timeline");
+        meta.lastChild.title = "The sender's mod counted this game wrong (a bug in one version counted every line twice), "
+            + "so its kills, finals, deaths and beds were rebuilt from the game's timeline";
     }
     if (game.edited_by) metaItem("Edited by", `${game.edited_by} (admin), ${localTime(game.edited_at)}`);
     const lobby = game.players.filter(p => !p.self);
@@ -533,6 +564,81 @@ async function deleteGame(game) {
         gamesChanged();
     } catch (error) {
         alert(`Could not delete the game: ${error.message}`);
+    }
+}
+
+// admins: games that may be this one sent by someone else, to combine with it
+async function renderCombine(game) {
+    const content = document.getElementById("gameContent");
+    content.innerHTML = "";
+    const top = el("div", "game-head");
+    top.append(el("span", "game-head-title", "Combine with the same game"),
+               el("span", "hint", `${game.mode_name || game.mode || "Bedwars"} · ${game.map || "Unknown map"} · ${localTime(game.started_at, true)} · sent by ${(game.submitters || []).map(s => s.user).join(", ") || game.submitted_by}`));
+    content.appendChild(top);
+    content.appendChild(el("p", "hint", "Games started within 30 minutes of this one that share players with it, most shared first. "
+        + "Pick the one that's the same game sent by someone else: they become one game with every sender."));
+    const back = el("button", "btn btn-gray", "Back");
+    back.type = "button";
+    back.onclick = () => renderGame(game);
+    const message = el("div", "message");
+    const wrapper = el("div", "table-wrapper");
+    content.append(wrapper, message);
+    const footer = el("div", "modal-footer");
+    footer.appendChild(back);
+    content.appendChild(footer);
+    let list;
+    try {
+        list = (await api("/games/similar", { json: { id: game.id } })).games;
+    } catch (error) {
+        message.textContent = error.message;
+        message.className = "message error";
+        return;
+    }
+    const table = el("table", "compact");
+    const hr = el("tr");
+    ["Started", "Mode", "Map", "Server", "Players in common", "Sent by", ""].forEach(h => hr.appendChild(el("th", "", h)));
+    const thead = el("thead");
+    thead.appendChild(hr);
+    const body = el("tbody");
+    if (!list.length) emptyRow(body, 7, "No other game started within 30 minutes shares players with this one.");
+    const total = game.players.length;
+    list.forEach(g => {
+        const pick = el("button", "btn btn-blue btn-small", "Same game");
+        pick.type = "button";
+        pick.onclick = async () => {
+            if (!confirm(`Combine these into one game?
+
+${g.mode_name || g.mode || "Bedwars"} on ${g.map || "?"}, sent by `
+                + `${g.submitters.map(s => s.user).join(", ")}, becomes the same game as this one. Each sender keeps their own copy, `
+                + "and the copies fill in each other's missed time. Separate undoes it.")) return;
+            pick.disabled = true;
+            try {
+                renderGame(await api("/games/combine", { json: { id: game.id, with: g.id } }));
+                gamesChanged();
+            } catch (error) {
+                pick.disabled = false;
+                message.textContent = error.message;
+                message.className = "message error";
+            }
+        };
+        body.appendChild(row([gameTime(g), el("span", "tag", g.mode_name || g.mode || "?"), g.map || "?", g.server || "-",
+                              `${g.shared} of ${Math.min(total, g.player_count || total)}`, submittersText(g), cell(pick)]));
+    });
+    table.append(thead, body);
+    wrapper.appendChild(table);
+}
+
+async function separateGame(game) {
+    const others = (game.submitters || []).filter(s => s.game !== game.id).map(s => s.user);
+    if (!confirm(`Separate ${game.submitted_by}'s copy from ${others.join(", ")}'s?
+
+Only do this if it's a different game `
+        + "that was combined by mistake. It becomes a game of its own, and lines the copies filled into each other are taken out.")) return;
+    try {
+        renderGame(await api("/games/separate", { json: { id: game.id } }));
+        gamesChanged();
+    } catch (error) {
+        alert(`Could not separate the game: ${error.message}`);
     }
 }
 
@@ -829,7 +935,7 @@ function playerGamesTable(info) {
     if (!info.games.length) emptyRow(body, 12, "Not seen in any submitted game.");
     info.games.forEach(g => {
         const tr = row([
-            localTime(g.timestamp), el("span", "tag", g.mode_name || g.mode || "?"), g.map || "?", submittersText(g),
+            gameTime(g), el("span", "tag", g.mode_name || g.mode || "?"), g.map || "?", submittersText(g),
             cell(relationEl(g.relation)),
             cell(g.won === 1 ? mcSpan("Won", "a") : g.won === 0 ? mcSpan("Lost", "c") : mcSpan("?", "7")),
             cell(g.kills, "num"), cell(g.deaths, "num"), cell(g.final_kills, "num"), cell(g.final_deaths, "num"),
