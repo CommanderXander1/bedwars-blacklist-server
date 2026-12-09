@@ -8,3 +8,4 @@ test.py
 __pycache__/
 mod_files/
 seed.py
+database.db.startup-lock

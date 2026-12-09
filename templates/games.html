@@ -112,10 +112,11 @@
                                 <th data-sort="mode">Mode</th>
                                 <th data-sort="map">Map</th>
                                 <th data-sort="result">Result</th>
-                                <th data-sort="finals" class="num" id="finalsHeader">FK</th>
+                                <th data-sort="finals" class="num" id="finalsHeader" title="The submitter's final kills; one number per submitter, in the order of the User column, when several sent the game">FK</th>
+                                <th data-sort="beds" class="num" id="bedsHeader" title="The submitter's beds broken; one number per submitter, in the order of the User column, when several sent the game">Beds</th>
                                 <th data-sort="players" class="num">Players</th>
-                                <th data-sort="flagged" class="num">Blacklisted</th>
-                                <th data-sort="tagged" class="num" title="Players besides the submitter with any tag: this blacklist or the lists the mod checks">Tagged</th>
+                                <th data-sort="flagged" class="num" title="Opponents (not the submitter's team) on this blacklist">Blacklisted</th>
+                                <th data-sort="tagged" class="num" title="Opponents (not the submitter's team) with any tag: this blacklist or the lists the mod checks">Tagged</th>
                                 <th data-sort="duration" class="num">Length</th>
                                 <th data-sort="submitter">User</th>
                             </tr>
@@ -640,12 +641,24 @@
             body.innerHTML = "";
             const player = filtersForm.elements.player.value.trim();
             document.getElementById("finalsHeader").textContent = player ? "Their FK" : "FK";
-            if (!data.games.length) emptyRow(body, 10, data.total ? "No games on this page." : "No games match.");
+            document.getElementById("bedsHeader").textContent = player ? "Their beds" : "Beds";
+            const ownCopies = !!filterValues().submitter;
+            if (!data.games.length) emptyRow(body, 11, data.total ? "No games on this page." : "No games match.");
 
             data.games.forEach(game => {
                 const line = player ? game.player : null;
                 const result = line ? (line.won === 1 ? true : line.won === 0 ? false : null) : game.result;
                 const flagged = game.flagged_count ? el("span", "tag tag-flagged", String(game.flagged_count)) : "-";
+                const tagged = game.tagged_count ? el("span", "tag tag-flagged", String(game.tagged_count)) : "-";
+                // the submitter's own number; with several submitters (everyone's games) each one's, like "5, 3"
+                const senders = game.submitters || [];
+                const perSender = (key, own) => {
+                    if (line) return cell(`${line[key] ?? "-"}`, "num");
+                    if (ownCopies || senders.length < 2) return cell(`${own ?? "-"}`, "num");
+                    const td = cell(senders.map(x => x[key] ?? "-").join(", "), "num");
+                    td.title = senders.map(x => `${whoText(x.user, x.name)}: ${x[key] ?? "-"}`).join(" · ");
+                    return td;
+                };
                 // their (or the submitter's) line, like the mod's: K D FD beds, bed lost / kept, clutch
                 const who = line ? { k: line.kills, d: line.deaths, fd: line.final_deaths, beds: line.beds_broken, bed: line.bed_lost }
                     : { k: game.self_kills, d: game.self_deaths, fd: game.self_final_deaths, beds: game.self_beds, bed: game.self_bed_lost };
@@ -666,8 +679,8 @@
                 const tr = row([
                     gameTime(game), el("span", "tag", game.mode_name || game.mode || "?"), mapCell,
                     resultCell,
-                    cell(line ? `${line.final_kills}` : (game.self_final_kills ?? "-"), "num"),
-                    cell(game.player_count, "num"), cell(flagged, "num"), cell(game.tagged_count ? n(game.tagged_count) : "-", "num"),
+                    perSender("final_kills", game.self_final_kills), perSender("beds_broken", game.self_beds),
+                    cell(game.player_count, "num"), cell(flagged, "num"), cell(tagged, "num"),
                     cell(durationText(game.duration), "num"),
                     submittersCell(game),
                 ], "clickable" + (game.duplicate_of && !filterValues().submitter && !person ? " duplicate" : ""));  // in someone's own games their copy counts

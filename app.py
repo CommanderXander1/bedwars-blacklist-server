@@ -68,11 +68,20 @@ BEDS_TOLERANCE = 15
 
 # ---------------------------------------------------------------- db connection
 
-def connect(path: str = DB_PATH) -> sqlite3.Connection:
-    con = sqlite3.connect(path, timeout=10)
+def connect(path: str = DB_PATH, timeout: float = 10) -> sqlite3.Connection:
+    con = sqlite3.connect(path, timeout=timeout)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA foreign_keys = ON")
     return con
+
+
+def write_lock(con: sqlite3.Connection) -> None:
+    """
+    takes the database's write lock now, until commit / rollback: two copies of one game sent at the same second (two
+    people leaving together) would otherwise each look for the other before either is stored, and both stay unlinked
+    """
+    if not con.in_transaction:
+        con.execute("BEGIN IMMEDIATE")
 
 
 def db() -> sqlite3.Connection:
@@ -2293,7 +2302,9 @@ def add_game():
         return error
     game_id = game["id"] or secrets.token_hex(16)
     con = db()
+    write_lock(con)
     if con.execute("SELECT 1 FROM game WHERE id = ?", (game_id,)).fetchone():
+        con.rollback()
         return jsonify({"success": True, "id": game_id, "duplicate": True, "message": "already submitted"}), 200
 
     cols = game["columns"]
@@ -2312,6 +2323,7 @@ def add_game():
         store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of, seen)
         undo_repeats(con, game_id, game["repeats"])
         recount_copy(con, game_id)
+        infer_teams(con, game_id)
         sync_private(con, game_id)
         if duplicate_of is not None:
             align_clocks(con, game_id, duplicate_of)
@@ -2340,10 +2352,13 @@ def update_game():
     if not game_id:
         return fail("id is required")
     con = db()
+    write_lock(con)
     row = con.execute("SELECT submitted_by, duplicate_of FROM game WHERE id = ?", (game_id,)).fetchone()
     if row is None:
+        con.rollback()
         return fail("game not found", 404)
     if row["submitted_by"] != g.user:
+        con.rollback()
         return fail("that game was sent by another account", 403)
 
     cols = game["columns"]
@@ -2367,6 +2382,7 @@ def update_game():
         store_game_players(cur, game_id, game["players"], cols["ended_at"] or cols["started_at"], duplicate_of, seen)
         undo_repeats(con, game_id, game["repeats"])
         recount_copy(con, game_id)
+        infer_teams(con, game_id)
         sync_private(con, game_id)
         if duplicate_of is not None:
             align_clocks(con, game_id, duplicate_of)
@@ -2559,19 +2575,48 @@ def align_late_copy(con, copy: dict, source: dict) -> None:
                     (offset, offset, copy["id"]))
 
 
+def copy_offset(copy: dict, source: dict) -> int:
+    """how many seconds later the source copy's clock has the same moments than this copy's: the middle difference
+    of the final kills / broken beds both saw themselves (0 when they share none)"""
+    mine = {k: t for k, (t, _) in matching.anchors(copy["events"]).items()}
+    diffs = sorted(t - mine[k] for k, (t, _) in matching.anchors(source["events"]).items() if k in mine)
+    return diffs[len(diffs) // 2] if diffs else 0
+
+
+def fits(line: dict, events: list) -> bool:
+    """whether a line from another copy belongs in this timeline: something it doesn't have yet, and possible there"""
+    low = lambda v: str(v or "").strip().lower()
+    kind, who, t = line.get("type"), low(line.get("player")), as_int(line.get("t")) or 0
+    for x in events:
+        xt, xkind = as_int(x.get("t")) or 0, x.get("type")
+        if kind == "TEAM_ELIMINATED":
+            if xkind == kind and low(x.get("team")) == low(line.get("team")):
+                return False
+            continue
+        if same_line(line, x):
+            return False
+        if kind in ("KILL", "DEATH"):
+            if xkind in ("KILL", "DEATH") and low(x.get("player")) == who and abs(xt - t) <= REPEAT_WINDOW:
+                return False  # the same death, a few seconds off
+            if xkind == "FINAL_KILL" and low(x.get("player")) == who and xt < t - 1:
+                return False  # they were already out
+        if kind == "FINAL_KILL" and xkind in ("KILL", "DEATH") and low(x.get("player")) == who and xt > t + 1:
+            return False  # this timeline has them dying again later
+    return True
+
+
 def fill_missed_time(con, root: str) -> None:
     """
-    kills a copy recorded without a killer get the killer another copy recognised ("killer_from"). then copies of a
-    game whose sender missed part of it (left before the end, disconnected and came back, or sent
-    "partial" / "missed") get the lines they missed from a complete copy (the first one with the game's end, not
-    partial): the kills, finals, deaths and broken beds the complete copy has in that time and this one doesn't, with
-    the counts, broken beds and eliminations they add. a sender who dropped out and came back (another copy has
-    "<them> disconnected." and "reconnected.") gets that time from the copy that saw it. added lines carry
-    "filled_from". who won is settled after, in settle_outcome. doesn't commit
+    the copies of a game fill each other in. kills a copy recorded without a killer get the killer another copy
+    recognised ("killer_from"). a late record is moved onto the game's clock. then every copy (but an admin-edited
+    one) gets the kills, finals, deaths, broken beds and eliminations another copy saw and it didn't, wherever they
+    fit its timeline (see fits): what it missed by leaving, disconnecting or joining late, and lines its chat
+    dropped, with the counts, broken beds and eliminations they add. added lines carry "filled_from". who won is
+    settled after, in settle_outcome. doesn't commit
     """
     copies = []
-    for r in con.execute("SELECT id, partial, started_at, submitter_name, data FROM game WHERE id = ? OR duplicate_of = ? "
-                         "ORDER BY rowid", (root, root)):
+    for r in con.execute("SELECT id, partial, started_at, submitter_name, edited_by, data FROM game "
+                         "WHERE id = ? OR duplicate_of = ? ORDER BY rowid", (root, root)):
         try:
             data = json.loads(r["data"] or "{}")
         except ValueError:
@@ -2580,13 +2625,15 @@ def fill_missed_time(con, root: str) -> None:
         me = r["submitter_name"] or (con.execute("SELECT username FROM game_player WHERE game = ? AND self = 1",
                                                  (r["id"],)).fetchone() or [None])[0]
         copies.append({"id": r["id"], "partial": bool(r["partial"]), "data": data, "events": events,
-                       "started_at": r["started_at"], "me": str(me or "").lower(),
+                       "started_at": r["started_at"], "me": str(me or "").lower(), "edited": bool(r["edited_by"]),
                        "complete": not r["partial"] and any(e.get("type") == "GAME_END" for e in events)})
     complete = next((c for c in copies if c["complete"]), None)
     if complete is not None:
         for c in copies:
             if joined_late(c["data"]):
                 align_late_copy(con, c, complete)
+    last_line = lambda c: max((as_int(e.get("t")) or 0 for e in c["events"] if not e.get("filled_from")), default=-1)
+
     # a kill one copy recorded without a killer (its mod didn't recognise the name) gets the killer another copy saw
     for c in copies:
         named = 0
@@ -2609,50 +2656,40 @@ def fill_missed_time(con, root: str) -> None:
             con.execute("UPDATE game SET data = ?, filled_lines = COALESCE(filled_lines, 0) + ? WHERE id = ?",
                         (json.dumps(c["data"]), named, c["id"]))
 
+    # every copy gets the lines another copy saw and it didn't, wherever they fit its own timeline: the time it
+    # missed by leaving, disconnecting or joining late, and any line its chat dropped. lines are lined up first (the
+    # same final kills / beds tell how far apart two copies' clocks start), and only added when they make sense:
+    # not after this copy saw the game end, no death of someone it already saw final killed, no final kill of someone
+    # it saw dying later, and nothing it already has (a final by victim, a bed by team, a kill or death of the same
+    # player within 4 seconds: nobody respawns that fast)
+    order = sorted(copies, key=lambda o: (not o["complete"], -last_line(o)))
     for c in copies:
-        # (the copy to take lines from, the times this copy missed)
-        jobs = []
-        if not c["complete"] and complete is not None:
-            # what the mod said it missed, else everything after its last line (it left / was cut off)
-            missed = c["data"].get("missed") or []
-            if missed:
-                windows = [(m.get("from") if m.get("from") is not None else -10 ** 9,
-                            m.get("to") if m.get("to") is not None else 10 ** 9) for m in missed if isinstance(m, dict)]
-            elif c["partial"]:
-                windows = [(-10 ** 9, 10 ** 9)]
-            else:
-                last = max((as_int(e.get("t")) or 0 for e in c["events"]), default=-10 ** 9)
-                windows = [(last - 2, 10 ** 9)]
-            jobs.append((complete, windows))
-        if c["me"] and not c["data"].get("missed"):
-            # the sender dropped out and came back: another copy saw "<them> disconnected." then "reconnected."
-            for o in copies:
-                if o is c:
-                    continue
-                gone = None
-                for e in sorted(o["events"], key=lambda e: as_int(e.get("t")) or 0):
-                    if str(e.get("player") or "").lower() != c["me"]:
-                        continue
-                    if e.get("type") == "DISCONNECT":
-                        gone = as_int(e.get("t")) or 0
-                    elif e.get("type") == "RECONNECT" and gone is not None:
-                        jobs.append((o, [(gone, as_int(e.get("t")) or 0)]))
-                        gone = None
+        if c["edited"]:
+            continue
+        own = lambda: c["events"] + added
         added, sources = [], []
-        for source, windows in jobs:
+        end = next((as_int(e.get("t")) for e in c["events"] if e.get("type") == "GAME_END"), None)
+        for source in order:
+            if source is c:
+                continue
+            offset = copy_offset(c, source)
             for e in source["events"]:
-                if e.get("type") not in REPEATABLE_EVENTS or e.get("filled_from"):
+                kind = e.get("type")
+                if (kind not in REPEATABLE_EVENTS and kind != "TEAM_ELIMINATED") or e.get("filled_from"):
                     continue
-                t = as_int(e.get("t")) or 0
-                if not any(lo <= t <= hi for lo, hi in windows) or any(same_line(e, x) for x in c["events"] + added):
+                t = (as_int(e.get("t")) or 0) - offset
+                if end is not None and t > end + 1:
                     continue
-                added.append({**e, "filled_from": source["id"]})
+                line = {**e, "t": t, "filled_from": source["id"]}
+                if not fits(line, own()):
+                    continue
+                added.append(line)
                 sources.append(source["id"])
         if not added:
             continue
         for e in added:
             t = as_int(e.get("t")) or 0
-            for field, column in REPEATABLE_EVENTS[e["type"]]:
+            for field, column in REPEATABLE_EVENTS.get(e["type"], ()):
                 if e.get(field):
                     con.execute(f"UPDATE game_player SET {column} = {column} + 1 WHERE game = ? AND username = ?",
                                 (c["id"], str(e[field])))
@@ -2666,6 +2703,83 @@ def fill_missed_time(con, root: str) -> None:
         c["data"]["events"] = c["events"] = sorted(c["events"] + added, key=lambda e: as_int(e.get("t")) or 0)
         con.execute("UPDATE game SET data = ?, filled_lines = COALESCE(filled_lines, 0) + ?, filled_from = ? WHERE id = ?",
                     (json.dumps(c["data"]), len(added), max(set(sources), key=sources.count), c["id"]))
+
+
+TEAM_LINES = ("FINAL_KILL", "KILL", "DEATH", "DISCONNECT", "RECONNECT")  # lines that carry the player's team
+
+
+def infer_teams(con, game_id: str) -> int:
+    """
+    players a copy has no team for (the mod read the tab list before teams were set) get one from its timeline: a
+    kill / final / death / disconnect line that names their team, or their team being eliminated the moment they
+    were final killed (the only player without a team final killed in the 2 seconds before, and no other team
+    eliminated then). then their bed, and whether they won when the winner is known. an admin-edited copy is left
+    alone. returns how many players got a team. doesn't commit
+    """
+    row = con.execute("SELECT data, winning_team, edited_by FROM game WHERE id = ?", (game_id,)).fetchone()
+    if row is None or row["edited_by"]:
+        return 0
+    missing = {r[0].lower(): r[0] for r in con.execute(
+        "SELECT username FROM game_player WHERE game = ? AND (team IS NULL OR team = '')", (game_id,))}
+    if not missing:
+        return 0
+    try:
+        events = [e for e in json.loads(row["data"] or "{}").get("events") or [] if isinstance(e, dict)]
+    except ValueError:
+        return 0
+    low = lambda v: str(v or "").strip().lower()
+    found: dict[str, str] = {}
+    for e in events:
+        if e.get("type") in TEAM_LINES and low(e.get("player")) in missing and e.get("team"):
+            found.setdefault(low(e["player"]), str(e["team"]))
+    finals = [(as_int(e.get("t")) or 0, low(e.get("player"))) for e in events if e.get("type") == "FINAL_KILL"]
+    gone = [(as_int(e.get("t")) or 0, str(e["team"])) for e in events if e.get("type") == "TEAM_ELIMINATED" and e.get("team")]
+    for t, team in gone:
+        if any(other != team and abs(t2 - t) <= 2 for t2, other in gone):
+            continue  # two teams out at once: can't tell whose final was whose
+        victims = [v for tf, v in finals if t - 2 <= tf <= t and v in missing and v not in found]
+        if len(victims) == 1:
+            found[victims[0]] = team
+    for name, team in found.items():
+        con.execute("UPDATE game_player SET team = ? WHERE game = ? AND username = ? AND (team IS NULL OR team = '')",
+                    (team, game_id, missing[name]))
+        bed = next((e for e in events if e.get("type") == "BED_BROKEN" and low(e.get("team")) == low(team)), None)
+        if bed is not None:
+            con.execute("UPDATE game_player SET bed_lost = 1, bed_lost_at = ?, bed_lost_by = ? "
+                        "WHERE game = ? AND username = ? AND COALESCE(bed_lost, 0) = 0",
+                        (as_int(bed.get("t")), bed.get("by"), game_id, missing[name]))
+        if row["winning_team"]:
+            con.execute("UPDATE game_player SET won = ? WHERE game = ? AND username = ? AND won IS NULL",
+                        (int(low(team) == low(row["winning_team"])), game_id, missing[name]))
+    return len(found)
+
+
+COPY_INFO_COLUMNS = ("map", "mode", "mode_name", "server")
+PLAYER_INFO_COLUMNS = ("uuid", "star", "fkdr", "team")
+
+
+def fill_copy_info(con, root: str) -> None:
+    """
+    what one copy of a game didn't get, another did: the map, mode and server (a mod that didn't read them), and each
+    player's uuid, star, FKDR and team (a mod that didn't look up stats or read teams). only empty values are filled;
+    an admin-edited copy is left alone. doesn't commit
+    """
+    copies = con.execute("SELECT id, edited_by, map, mode, mode_name, server FROM game WHERE id = ? OR duplicate_of = ? "
+                         "ORDER BY id = ? DESC, rowid", (root, root, root)).fetchall()
+    if len(copies) < 2:
+        return
+    ids = [c["id"] for c in copies]
+    marks = ",".join("?" * len(ids))
+    for column in COPY_INFO_COLUMNS:
+        value = next((c[column] for c in copies if c[column]), None)
+        if value:
+            con.execute(f"UPDATE game SET {column} = ? WHERE id IN ({marks}) AND ({column} IS NULL OR {column} = '') "
+                        "AND edited_by IS NULL", [value] + ids)
+    sets = ", ".join(f"""{c} = COALESCE(NULLIF({c}, ''), (SELECT o.{c} FROM game_player o WHERE o.game IN ({marks})
+                         AND o.game != game_player.game AND o.username = game_player.username
+                         AND o.{c} IS NOT NULL AND o.{c} != '' LIMIT 1))""" for c in PLAYER_INFO_COLUMNS)
+    con.execute(f"UPDATE game_player SET {sets} WHERE game IN ({marks}) "
+                f"AND game NOT IN (SELECT id FROM game WHERE edited_by IS NOT NULL)", ids * len(PLAYER_INFO_COLUMNS) + ids)
 
 
 def settle_outcome(con, root: str) -> None:
@@ -2751,6 +2865,9 @@ def refresh_conflicts(con, game_id) -> None:
     if row is not None:
         root = lead_copy(con, row[0])
         fill_missed_time(con, root)
+        for (copy,) in con.execute("SELECT id FROM game WHERE id = ? OR duplicate_of = ?", (root, root)).fetchall():
+            infer_teams(con, copy)
+        fill_copy_info(con, root)
         settle_outcome(con, root)
     info = game_conflicts(con, game_id)
     if info is None:
@@ -3187,6 +3304,15 @@ def none_if_negative(value):
     return None if value is None or value < 0 else value
 
 
+def opponent(alias: str) -> str:
+    """
+    sql: a game_player row is someone the copy's sender played against, not the sender or a teammate (anyone else
+    when their team or the sender's isn't known). the lobby numbers (FKDR, star, tagged, nicks) count these
+    """
+    return (f"({alias}.self = 0 AND NOT EXISTS (SELECT 1 FROM game_player m WHERE m.game = {alias}.game AND m.self = 1 "
+            f"AND m.team IS NOT NULL AND m.team != '' AND m.team = {alias}.team COLLATE NOCASE))")
+
+
 def tag_of(alias: str, column: str = "tag") -> str:
     """
     sql for a game_player row's blacklist entry: by uuid, or by name for nicks / entries without a uuid yet.
@@ -3211,14 +3337,17 @@ def game_submitters(con, game_ids) -> dict[str, list[dict]]:
     by_root: dict[str, list[dict]] = {}
     seen: set[tuple[str, str]] = set()
     for r in con.execute(f"""
-        SELECT id, COALESCE(duplicate_of, id) AS root, submitted_by, submitter_name, result, my_team
-        FROM game WHERE id IN ({rmarks}) OR duplicate_of IN ({rmarks}) ORDER BY rowid
+        SELECT g.id, COALESCE(g.duplicate_of, g.id) AS root, g.submitted_by, g.submitter_name, g.result, g.my_team,
+               me.final_kills, me.beds_broken, me.kills, me.deaths, me.final_deaths
+        FROM game g LEFT JOIN game_player me ON me.game = g.id AND me.self = 1
+        WHERE g.id IN ({rmarks}) OR g.duplicate_of IN ({rmarks}) ORDER BY g.rowid
     """, root_ids + root_ids):
         if (r["root"], r["submitted_by"]) in seen:
             continue  # the same person sent it twice: once is enough
         seen.add((r["root"], r["submitted_by"]))
         by_root.setdefault(r["root"], []).append({"game": r["id"], "user": r["submitted_by"], "name": r["submitter_name"],
-                                                  "result": r["result"], "team": r["my_team"]})
+                                                  "result": r["result"], "team": r["my_team"],
+                                                  "final_kills": r["final_kills"], "beds_broken": r["beds_broken"]})
     return {i: by_root.get(roots[i], []) for i in ids if i in roots}
 
 
@@ -3337,7 +3466,7 @@ def game_filters(args) -> tuple[str, list]:
             where.append("EXISTS (SELECT 1 FROM game_player x WHERE x.game = g.id AND x.username = ?)")
             params.append(player)
     if as_bool(args.get("flagged")):
-        where.append(f"EXISTS (SELECT 1 FROM game_player x WHERE x.game = g.id AND x.self = 0 AND {tag_of('x')} IS NOT NULL)")
+        where.append(f"EXISTS (SELECT 1 FROM game_player x WHERE x.game = g.id AND {opponent('x')} AND {tag_of('x')} IS NOT NULL)")
     q = (args.get("q") or "").strip()
     if q:
         like = f"%{q}%"
@@ -3350,7 +3479,7 @@ def game_filters(args) -> tuple[str, list]:
 GAME_SORTS = {
     "time": "COALESCE(g.started_at, g.timestamp)", "duration": "g.duration", "map": "g.map", "mode": "g.mode_name",
     "players": "g.player_count", "submitter": "g.submitted_by", "result": "g.result", "server": "g.server",
-    "finals": "self_final_kills", "flagged": "flagged_count", "tagged": "tagged_count",
+    "finals": "self_final_kills", "beds": "self_beds", "flagged": "flagged_count", "tagged": "tagged_count",
 }
 
 GAME_LIST_SQL = f"""
@@ -3361,8 +3490,8 @@ GAME_LIST_SQL = f"""
            me.deaths AS self_deaths, me.beds_broken AS self_beds, me.bed_lost AS self_bed_lost,
            (SELECT r.conflicts FROM game r WHERE r.id = COALESCE(g.duplicate_of, g.id)) AS copy_conflicts,
            (SELECT COUNT(*) FROM game_player x
-             WHERE x.game = g.id AND x.self = 0 AND {tag_of('x')} IS NOT NULL) AS flagged_count,
-           (SELECT COUNT(*) FROM game_player x WHERE x.game = g.id AND x.self = 0
+             WHERE x.game = g.id AND {opponent('x')} AND {tag_of('x')} IS NOT NULL) AS flagged_count,
+           (SELECT COUNT(*) FROM game_player x WHERE x.game = g.id AND {opponent('x')}
               AND (COALESCE(x.tags, '[]') != '[]' OR {tag_of('x')} IS NOT NULL)) AS tagged_count
     FROM game g LEFT JOIN game_player me ON me.game = g.id AND me.self = 1
 """
@@ -3663,19 +3792,19 @@ def games_overview():
     """
     stats about the games themselves (whole lobbies, not anyone's own numbers) for the /games/search filters:
     how many, how long, most played maps / modes / times, players, tagged players and nicks per game, the average
-    lobby FKDR and star (everyone but the submitter, FKDR capped like the summary), finals / beds / kills per game
+    lobby FKDR and star (the submitter's opponents, FKDR capped like the summary), finals / beds / kills per game
     """
     args = body_args()
     where, params = game_filters(args)
     rows = [dict(r) for r in db().execute(f"""
         SELECT g.id, g.started_at, g.duration, g.result, g.map, g.mode_name, g.mode, g.submitted_by,
-               COUNT(x.username) AS players, SUM(x.nick) AS nicks,
-               SUM(CASE WHEN x.self = 0 AND x.nick = 0 AND x.fkdr >= 0 THEN MIN(x.fkdr, {FKDR_CAP}) END) AS fkdr_sum,
-               SUM(x.self = 0 AND x.nick = 0 AND x.fkdr >= 0) AS fkdr_n,
-               SUM(CASE WHEN x.self = 0 AND x.nick = 0 AND x.star >= 0 THEN x.star END) AS star_sum,
-               SUM(x.self = 0 AND x.nick = 0 AND x.star >= 0) AS star_n,
-               SUM(x.self = 0 AND (COALESCE(x.tags, '[]') != '[]' OR {tag_of('x')} IS NOT NULL)) AS tagged,
-               SUM(x.self = 0 AND {tag_of('x')} IS NOT NULL) AS blacklisted,
+               COUNT(x.username) AS players, SUM(x.nick AND {opponent('x')}) AS nicks,
+               SUM(CASE WHEN {opponent('x')} AND x.nick = 0 AND x.fkdr >= 0 THEN MIN(x.fkdr, {FKDR_CAP}) END) AS fkdr_sum,
+               SUM({opponent('x')} AND x.nick = 0 AND x.fkdr >= 0) AS fkdr_n,
+               SUM(CASE WHEN {opponent('x')} AND x.nick = 0 AND x.star >= 0 THEN x.star END) AS star_sum,
+               SUM({opponent('x')} AND x.nick = 0 AND x.star >= 0) AS star_n,
+               SUM({opponent('x')} AND (COALESCE(x.tags, '[]') != '[]' OR {tag_of('x')} IS NOT NULL)) AS tagged,
+               SUM({opponent('x')} AND {tag_of('x')} IS NOT NULL) AS blacklisted,
                SUM(x.final_kills) AS finals, SUM(x.beds_broken) AS beds, SUM(x.kills) AS kills
         FROM game g LEFT JOIN game_player x ON x.game = g.id
         {where}
@@ -3798,6 +3927,10 @@ def games_trend():
                     "average": summarize(rows), "points": points}), 200
 
 
+# one row per person met: a nick gets a new random uuid every game, so nicks are counted by their nick name
+PLAYER_KEY = "CASE WHEN x.nick THEN 'nick:' || lower(x.username) ELSE COALESCE(x.uuid, lower(x.username)) END"
+
+
 @app.route("/games/players", methods=["POST"])
 @api_auth_required
 def games_players():
@@ -3810,14 +3943,14 @@ def games_players():
                SUM(x.beds_broken) AS beds_broken, SUM(x.won = 1) AS wins, SUM(x.won = 0) AS losses,
                MAX(x.star) AS star, MAX(x.fkdr) AS fkdr, {tag_of('x')} AS tag, MAX(g.timestamp) AS last_seen
         FROM game g JOIN game_player x ON x.game = g.id AND x.self = 0 {where}
-        GROUP BY COALESCE(x.uuid, lower(x.username)) ORDER BY games DESC, final_kills DESC LIMIT 25
+        GROUP BY {PLAYER_KEY} ORDER BY games DESC, final_kills DESC LIMIT 25
     """, params)]
     flagged_players = [dict(r) for r in con.execute(f"""
         SELECT x.username, x.uuid, MAX(x.nick) AS nick, {tag_of('x')} AS tag, COUNT(*) AS games,
                SUM(x.final_kills) AS final_kills, SUM(x.won = 1) AS wins, SUM(x.won = 0) AS losses,
                MAX(x.star) AS star, MAX(x.fkdr) AS fkdr, MAX(g.timestamp) AS last_seen
-        FROM game g JOIN game_player x ON x.game = g.id AND x.self = 0 {where}
-        GROUP BY COALESCE(x.uuid, lower(x.username)) HAVING tag IS NOT NULL ORDER BY games DESC LIMIT 25
+        FROM game g JOIN game_player x ON x.game = g.id AND {opponent('x')} {where}
+        GROUP BY {PLAYER_KEY} HAVING tag IS NOT NULL ORDER BY games DESC LIMIT 25
     """, params)]
     attach_mains(top_players + flagged_players)
     return jsonify({"success": True, "top_players": top_players, "flagged_players": flagged_players}), 200
@@ -3992,8 +4125,36 @@ def move_aside(con, table: str) -> None:
     con.execute(f"ALTER TABLE {table} RENAME TO {name}")
 
 
+class startup_lock:
+    """
+    one process at a time sets up the database: with several workers (gunicorn) each one imports the app and would run
+    the one-time migrations at once, and the second one fails with "database is locked". the others wait here, then
+    find them done. a lock file beside the database, released when the process ends, even if it crashes
+    """
+    def __init__(self, path: str):
+        self.path = os.path.abspath(path) + ".startup-lock"
+
+    def __enter__(self):
+        self.file = open(self.path, "a+")
+        try:
+            import fcntl
+            fcntl.flock(self.file, fcntl.LOCK_EX)
+        except ImportError:  # windows (local testing): one process anyway
+            pass
+        return self
+
+    def __exit__(self, *exc):
+        self.file.close()  # releases the lock
+
+
 def init_db(path: str = DB_PATH) -> None:
-    con = connect(path)
+    with startup_lock(path):
+        _init_db(path)
+
+
+def _init_db(path: str) -> None:
+    # waits up to 10 minutes for anything else writing (a request, the backfill thread) instead of failing
+    con = connect(path, timeout=600)
     con.execute("PRAGMA journal_mode = WAL")  # readers don't block the writer (backfill thread, submits)
 
     con.execute("""
@@ -4239,6 +4400,23 @@ def init_db(path: str = DB_PATH) -> None:
         print(f"[startup] settled who won in {len(roots)} games sent by several people; games whose copies disagree: "
               f"{before} -> {after}", flush=True)
         con.execute("PRAGMA user_version = 4")
+    if con.execute("PRAGMA user_version").fetchone()[0] < 6:
+        # once: every stored game checked again for other copies of it (copies sent at the same second missed each
+        # other before the write lock), players without a team worked out from the timeline, and every game sent by
+        # several people filled in from its other copies again (map / mode / server, stars and teams, and every line
+        # one copy saw that another's timeline is missing)
+        fresh = con.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'game_player'").fetchone() is None
+        teams = 0 if fresh else sum(infer_teams(con, game_id) for (game_id,) in con.execute(
+            "SELECT DISTINCT game FROM game_player WHERE team IS NULL OR team = ''").fetchall())
+        linked = con.execute("SELECT COUNT(*) FROM game WHERE duplicate_of IS NOT NULL").fetchone()[0]
+        relink_same_games(con)
+        roots = con.execute("SELECT DISTINCT duplicate_of FROM game WHERE duplicate_of IS NOT NULL").fetchall()
+        for (root,) in roots:
+            refresh_conflicts(con, root)
+        linked = con.execute("SELECT COUNT(*) FROM game WHERE duplicate_of IS NOT NULL").fetchone()[0] - linked
+        print(f"[startup] {teams} players got their team from the timeline; {linked} more copies combined; "
+              f"{len(roots)} games sent by several people filled in from each other", flush=True)
+        con.execute("PRAGMA user_version = 6")
     for index in ("timestamp", "mode_name", "map", "submitted_by", "server, started_at", "duplicate_of"):
         con.execute(f"CREATE INDEX IF NOT EXISTS game_{index.split(',')[0]} ON game({index})")
 

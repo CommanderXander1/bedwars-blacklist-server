@@ -393,7 +393,9 @@ function renderGame(game) {
             + "so its kills, finals, deaths and beds were rebuilt from the game's timeline";
     }
     if (game.edited_by) metaItem("Edited by", `${game.edited_by} (admin), ${localTime(game.edited_at)}`);
-    const lobby = game.players.filter(p => !p.self);
+    // the lobby is who the sender played against: not them or their team (everyone else when the team isn't known)
+    const selfTeam = ((game.players.find(p => p.self) || {}).team || "").toLowerCase();
+    const lobby = game.players.filter(p => !p.self && !(selfTeam && (p.team || "").toLowerCase() === selfTeam));
     const known = lobby.filter(p => !p.nick && p.fkdr !== null && p.fkdr >= 0);
     const stars = lobby.filter(p => !p.nick && p.star !== null && p.star >= 0);
     const avg = (list, f) => list.length ? list.reduce((a, p) => a + f(p), 0) / list.length : null;
@@ -402,6 +404,7 @@ function renderGame(game) {
     const total = k => game.players.reduce((a, p) => a + (p[k] || 0), 0);
     metaItem("Lobby", `FKDR ${dec(lobbyFkdr)} · star ${lobbyStar === null ? "-" : Math.round(lobbyStar)} · `
         + `${tagged} tagged · ${lobby.filter(p => p.nick).length} nicks`);
+    meta.lastChild.title = "The sender's opponents: everyone not on their team";
     metaItem("Whole game", `${total("final_kills")} finals · ${total("beds_broken")} beds · ${total("kills")} kills`);
     const compared = game.copies_compared;
     if (compared && !compared.conflicts.length) metaItem("Copies", `all ${compared.copies.length} agree`);
