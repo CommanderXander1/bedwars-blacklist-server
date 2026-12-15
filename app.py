@@ -1,6 +1,7 @@
 import datetime
 import hmac
 import json
+import math
 
 import matching
 import os
@@ -1292,7 +1293,7 @@ def stats_from(p: dict, flat: bool) -> dict:
 
 
 def period_from(d, overall: dict) -> dict | None:
-    """a daily / weekly BedwarsStats delta from the mod (urchin) -> stored json"""
+    """a daily / weekly / monthly BedwarsStats delta from the mod (urchin) -> stored json"""
     if not isinstance(d, dict):
         return None
     s = with_ratios(counters_from(d))
@@ -1304,26 +1305,28 @@ def period_from(d, overall: dict) -> dict | None:
 
 
 def record_stats(cur, uuid: str, name: str, stats: dict, at: str, source: str,
-                 daily: dict | None = None, weekly: dict | None = None, periods_at: str | None = None) -> None:
+                 daily: dict | None = None, weekly: dict | None = None, periods_at: str | None = None,
+                 monthly: dict | None = None) -> None:
     """latest stats per player (only newer data overwrites, missing fields keep their old value) plus history"""
-    if not any(v is not None for v in stats.values()) and daily is None and weekly is None:
+    if not any(v is not None for v in stats.values()) and daily is None and weekly is None and monthly is None:
         return
     cols = ", ".join(STAT_COLUMNS)
     updates = ", ".join(f"{c} = COALESCE(excluded.{c}, {c})" for c in STAT_COLUMNS if c != "winstreak_estimated")
     # the flag belongs to whichever winstreak is kept
     updates += (", winstreak_estimated = CASE WHEN excluded.winstreak IS NOT NULL "
                 "THEN excluded.winstreak_estimated ELSE winstreak_estimated END")
-    periods_at = (periods_at or at) if daily is not None or weekly is not None else None
+    periods_at = (periods_at or at) if daily is not None or weekly is not None or monthly is not None else None
     cur.execute(f"""
-        INSERT INTO player_stats (uuid, username, {cols}, daily, weekly, periods_at, updated_at, source)
-        VALUES (?, ?, {", ".join("?" * len(STAT_COLUMNS))}, ?, ?, ?, ?, ?)
+        INSERT INTO player_stats (uuid, username, {cols}, daily, weekly, monthly, periods_at, updated_at, source)
+        VALUES (?, ?, {", ".join("?" * len(STAT_COLUMNS))}, ?, ?, ?, ?, ?, ?)
         ON CONFLICT(uuid) DO UPDATE SET username = excluded.username, {updates},
             daily = COALESCE(excluded.daily, daily), weekly = COALESCE(excluded.weekly, weekly),
+            monthly = COALESCE(excluded.monthly, monthly),
             periods_at = COALESCE(excluded.periods_at, periods_at),
             updated_at = excluded.updated_at, source = excluded.source
         WHERE excluded.updated_at >= player_stats.updated_at
     """, (uuid, name, *[stats.get(c) for c in STAT_COLUMNS], json.dumps(daily) if daily else None,
-          json.dumps(weekly) if weekly else None, periods_at, at, source))
+          json.dumps(weekly) if weekly else None, json.dumps(monthly) if monthly else None, periods_at, at, source))
 
     # history: the denicker matches old final / bed counts, and daily / weekly are worked out from it
     if stats.get("finals") is None and stats.get("beds") is None:
@@ -1351,6 +1354,30 @@ def record_skin(cur, skin_hash, uuid: str | None, name: str, nick: bool, at: str
     """, (skin_hash.lower(), uuid, name, int(nick), clean_uuid(owner), at, at))
 
 
+COSMETIC_SLOT_RE = re.compile(r"^active[A-Za-z_]{1,40}$")
+COSMETIC_VALUE_RE = re.compile(r"^[A-Za-z0-9_]{1,64}$")
+
+
+def clean_cosmetics(d) -> dict | None:
+    """{"activeKillEffect": "killeffect_cow_rocket", ...} from the mod, with anything malformed left out"""
+    if not isinstance(d, dict) or len(d) > 30:
+        return None
+    return {k: v for k, v in d.items() if isinstance(k, str) and isinstance(v, str)
+            and COSMETIC_SLOT_RE.match(k) and COSMETIC_VALUE_RE.match(v)}
+
+
+def record_cosmetics(cur, uuid: str, cosmetics: dict, at: str) -> None:
+    """a player's selected cosmetics, replacing older ones (only newer data overwrites)"""
+    row = cur.execute("SELECT updated_at FROM cosmetics_known WHERE uuid = ?", (uuid,)).fetchone()
+    if row is not None and row[0] > at:
+        return
+    cur.execute("INSERT INTO cosmetics_known (uuid, updated_at) VALUES (?, ?) "
+                "ON CONFLICT(uuid) DO UPDATE SET updated_at = excluded.updated_at", (uuid, at))
+    cur.execute("DELETE FROM player_cosmetic WHERE uuid = ?", (uuid,))
+    cur.executemany("INSERT INTO player_cosmetic (uuid, slot, value) VALUES (?, ?, ?)",
+                    [(uuid, k, v) for k, v in cosmetics.items()])
+
+
 def store_player_stats(cur, p: dict, at: str, source: str, flat: bool) -> bool:
     """stats + skin for one player entry, from /stats/add or a game; returns whether stats were stored"""
     uuid, name = clean_uuid(p.get("uuid")), p.get("name") or p.get("username")
@@ -1364,13 +1391,20 @@ def store_player_stats(cur, p: dict, at: str, source: str, flat: bool) -> bool:
             record_denick(cur, name, denick, at, f"stats:{g.user}")
     if not uuid or nick:
         return False
+    cosmetics = clean_cosmetics(p.get("cosmetics"))
+    if cosmetics is not None:
+        try:
+            cosmetics_at = parse_time(first(p, "cosmeticsAt", "cosmetics_at")) or at
+        except (ValueError, TypeError, OverflowError, OSError):
+            cosmetics_at = at
+        record_cosmetics(cur, uuid, cosmetics, cosmetics_at)
     stats = stats_from(p, flat)
     try:
         periods_at = parse_time(first(p, "periodsAt", "periods_at"))  # when urchin's daily / weekly were fetched
     except (ValueError, TypeError, OverflowError, OSError):
         periods_at = None
     record_stats(cur, uuid, name, stats, at, source, period_from(p.get("daily"), stats),
-                 period_from(p.get("weekly"), stats), periods_at)
+                 period_from(p.get("weekly"), stats), periods_at, period_from(p.get("monthly"), stats))
     return True
 
 
@@ -1384,7 +1418,10 @@ def add_stats():
         "overall": {"experience", "wins", "losses", "finalKills", "finalDeaths", "kills", "deaths",
                     "bedsBroken", "bedsLost", "gamesPlayed", "winstreak"},
         "daily": {same fields, the change today}, "weekly": {same, the change this week},
-        "periodsAt" (when daily / weekly were fetched, if not the same as "at")
+        "monthly": {same, the change this month},
+        "periodsAt" (when daily / weekly / monthly were fetched, if not the same as "at"),
+        "cosmetics": {"activeKillEffect": "killeffect_cow_rocket", ...} (selected bedwars cosmetics; a missing
+                     slot is the default), "cosmeticsAt" (when they were read, if not "at")
     }]}   (up to 500; everything but uuid / name is optional)
     """
     data = json_body() or {}
@@ -1412,8 +1449,9 @@ def fresh_stats():
     """
     which of these players already have stats from the last max_age_hours (sent by anyone, or a website refresh),
     so the mod doesn't spend a hypixel request on them. body {"uuids": [...] (max 500, dashed or not),
-    "max_age_hours": 72} -> {"fresh": [the uuids as sent]}. updated_at is when the stats were fetched (the entry's
-    "at"), so a batch uploaded late doesn't make old data look fresh
+    "max_age_hours": 72} -> {"fresh": [the uuids as sent], "cosmetics": [those whose cosmetics are known, any age]}.
+    updated_at is when the stats were fetched (the entry's "at"), so a batch uploaded late doesn't make old data
+    look fresh. cosmetics change rarely, so old ones still count
     """
     data = json_body() or {}
     sent = data.get("uuids")
@@ -1426,11 +1464,14 @@ def fresh_stats():
             wanted.setdefault(clean, []).append(u)
     hours = min(max(as_int(data.get("max_age_hours")) or 72, 1), 24 * 30)
     if not wanted:
-        return jsonify({"success": True, "fresh": []}), 200
+        return jsonify({"success": True, "fresh": [], "cosmetics": []}), 200
     since = (datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(hours=hours)).strftime("%Y-%m-%d %H:%M:%S")
     marks = ",".join("?" * len(wanted))
     rows = db().execute(f"SELECT uuid FROM player_stats WHERE uuid IN ({marks}) AND updated_at >= ?", (*wanted, since))
-    return jsonify({"success": True, "fresh": [orig for r in rows for orig in wanted[r["uuid"]]]}), 200
+    fresh = [orig for r in rows for orig in wanted[r["uuid"]]]
+    known = db().execute(f"SELECT uuid FROM cosmetics_known WHERE uuid IN ({marks})", tuple(wanted))
+    cosmetics = [orig for r in known for orig in wanted[r["uuid"]]]
+    return jsonify({"success": True, "fresh": fresh, "cosmetics": cosmetics}), 200
 
 
 def player_periods(stats) -> dict:
@@ -1838,7 +1879,7 @@ def player_info(user: str, uuid: str | None) -> dict:
 
     stats_out = None
     if stats is not None and not str(stats["updated_at"]).startswith("1970"):  # 1970: only urchin's periods so far
-        stats_out = {k: stats[k] for k in stats.keys() if k not in ("daily", "weekly", "periods_at")}
+        stats_out = {k: stats[k] for k in stats.keys() if k not in ("daily", "weekly", "monthly", "periods_at")}
     name = (stats["username"] if stats else None) or (tag["username"] if tag else None) \
         or (games_rows[0]["username"] if games_rows else None) or user
     me = {"uuid": uuid, "username": name, "nick": bool(tag["nick"]) if tag else False}
@@ -1920,6 +1961,156 @@ def denick_skin():
     attach_mains(rows)
     owners = sorted({r["owner_uuid"] for r in rows if r["owner_uuid"]})
     return jsonify({"success": True, "hash": skin_hash.lower(), "owners": owners, "seen": rows}), 200
+
+
+SIGNATURE_KEY_RE = re.compile(r"^[ -~]{1,160}$")  # printable ascii
+# a key names a cosmetic once this many sightings agree, this share of them on one value, and that value is this
+# many times more common among them than among all players (so a common sound everyone makes doesn't count)
+SIGNATURE_MIN_SEEN = 3
+SIGNATURE_MIN_SHARE = 0.6
+SIGNATURE_MIN_LIFT = 3.0
+
+
+@app.route("/cosmetics/learn", methods=["POST"])
+@api_auth_required
+def cosmetics_learn():
+    """
+    body {"seen": [{"slot": "activeKillMessages", "key": "{v} was ... by {k}.", "value": "killmessages_glorious"
+    (or "default"), "times": 1}, ...]} (up to 500): what real players with known cosmetics showed in a game
+    """
+    data = json_body() or {}
+    seen = data.get("seen")
+    if not isinstance(seen, list) or len(seen) > 500:
+        return fail("seen must be a list of at most 500 objects")
+    con = db()
+    now = now_sql()
+    stored = 0
+    for e in seen:
+        if not isinstance(e, dict):
+            continue
+        slot, key, value = e.get("slot"), e.get("key"), e.get("value")
+        times = min(max(as_int(e.get("times")) or 1, 1), 50)
+        if not (isinstance(slot, str) and COSMETIC_SLOT_RE.match(slot) and isinstance(key, str)
+                and SIGNATURE_KEY_RE.match(key) and isinstance(value, str) and COSMETIC_VALUE_RE.match(value)):
+            continue
+        con.execute("""
+            INSERT INTO cosmetic_signature (slot, key, value, times, updated_at) VALUES (?, ?, ?, ?, ?)
+            ON CONFLICT(slot, key, value) DO UPDATE SET times = times + excluded.times, updated_at = excluded.updated_at
+        """, (slot, key, value, times, now))
+        stored += 1
+    con.commit()
+    return jsonify({"success": True, "stored": stored}), 200
+
+
+def base_rates(con, slot: str) -> dict:
+    """how common each value of a slot is among players whose cosmetics are known; "default" = none selected"""
+    total = con.execute("SELECT COUNT(*) FROM cosmetics_known").fetchone()[0]
+    if not total:
+        return {}
+    rates = {r[0]: r[1] / total for r in con.execute(
+        "SELECT value, COUNT(*) FROM player_cosmetic WHERE slot = ? GROUP BY value", (slot,))}
+    rates["default"] = max(0.0, 1.0 - sum(rates.values()))
+    return rates
+
+
+def infer_cosmetic(con, slot: str, keys: list) -> dict | None:
+    """the cosmetic a nick's keys in one slot point to, from everyone's sightings: {value, share, seen} or None"""
+    tally = {}
+    for k in keys:
+        for value, times in con.execute("SELECT value, times FROM cosmetic_signature WHERE slot = ? AND key = ?", (slot, k)):
+            tally[value] = tally.get(value, 0) + times
+    seen = sum(tally.values())
+    if seen < SIGNATURE_MIN_SEEN:
+        return None
+    value, n = max(tally.items(), key=lambda kv: kv[1])
+    share = n / seen
+    base = base_rates(con, slot).get(value, 0.0)
+    lift = share / base if base > 0 else float("inf")
+    if value == "default" or share < SIGNATURE_MIN_SHARE or lift < SIGNATURE_MIN_LIFT:
+        return None
+    return {"value": value, "share": round(share, 3), "seen": seen}
+
+
+@app.route("/cosmetics/signatures", methods=["GET", "POST"])
+@api_auth_required
+def cosmetics_signatures():
+    """everything learned so far, as {slot: {key: value}} for keys that name a cosmetic (to ship inside the mod)"""
+    con = db()
+    keys = {}
+    for slot, key in con.execute("SELECT DISTINCT slot, key FROM cosmetic_signature"):
+        keys.setdefault(slot, []).append(key)
+    out = {}
+    for slot, ks in keys.items():
+        for k in ks:
+            got = infer_cosmetic(con, slot, [k])
+            if got:
+                out.setdefault(slot, {})[k] = got["value"]
+    return jsonify({"success": True, "signatures": out}), 200
+
+
+@app.route("/stats/denick/cosmetics", methods=["POST"])
+@api_auth_required
+def denick_cosmetics():
+    """
+    body {"cosmetics": {"activeKillEffect": "killeffect_cow_rocket", ...} (cosmetics a nick is known to use) and/or
+    "observed": {"activeKillMessages": ["{v} was ... by {k}.", ...], ...} (what the nick showed in a game: turned
+    into cosmetics with what everyone's games taught the server), "limit": 20}
+    -> {"inferred": {slot: {value, share, seen}}, "candidates": [...]}: players who have them selected, best first.
+    each matching slot scores by how rare that choice is (log(players known / players with it)); a known player with
+    another choice in an observed slot loses that much (cosmetics are changed now and then, so it's not ruled out).
+    default choices aren't stored, so they don't match
+    """
+    data = json_body() or {}
+    con = db()
+    seen = clean_cosmetics(data.get("cosmetics")) or {}
+    inferred = {}
+    observed = data.get("observed")
+    if isinstance(observed, dict):
+        for slot, keys in list(observed.items())[:30]:
+            if not (isinstance(slot, str) and COSMETIC_SLOT_RE.match(slot) and isinstance(keys, list)) or slot in seen:
+                continue
+            keys = [k for k in keys[:50] if isinstance(k, str) and SIGNATURE_KEY_RE.match(k)]
+            got = infer_cosmetic(con, slot, keys) if keys else None
+            if got:
+                inferred[slot] = got
+                seen[slot] = got["value"]
+    if not seen:
+        if isinstance(observed, dict):
+            return jsonify({"success": True, "known": 0, "inferred": {}, "candidates": []}), 200
+        return fail("cosmetics must be an object of at least one {slot: value}")
+    limit = min(max(as_int(data.get("limit")) or 20, 1), 100)
+    total = con.execute("SELECT COUNT(*) FROM cosmetics_known").fetchone()[0]
+    if total == 0:
+        return jsonify({"success": True, "known": 0, "inferred": inferred, "candidates": []}), 200
+    weights = {}
+    for slot, value in seen.items():
+        n = con.execute("SELECT COUNT(*) FROM player_cosmetic WHERE slot = ? AND value = ?", (slot, value)).fetchone()[0]
+        weights[slot] = math.log(total / n) if n else 0.0
+    where = " OR ".join("(slot = ? AND value = ?)" for _ in seen)
+    args = [x for kv in seen.items() for x in kv]
+    uuids = [r[0] for r in con.execute(f"SELECT DISTINCT uuid FROM player_cosmetic WHERE {where} LIMIT 5000", args)]
+    if not uuids:
+        return jsonify({"success": True, "known": total, "inferred": inferred, "candidates": []}), 200
+    marks = ",".join("?" * len(uuids))
+    slots = ",".join("?" * len(seen))
+    have = {}
+    for r in con.execute(f"SELECT uuid, slot, value FROM player_cosmetic WHERE uuid IN ({marks}) AND slot IN ({slots})",
+                         (*uuids, *seen)):
+        have.setdefault(r[0], {})[r[1]] = r[2]
+    out = []
+    for u in uuids:
+        mine = have.get(u, {})
+        matched = [k for k, v in seen.items() if mine.get(k) == v]
+        other = [k for k, v in seen.items() if k in mine and mine[k] != v]
+        score = sum(weights[k] for k in matched) - sum(weights[k] for k in other)
+        out.append({"uuid": u, "score": round(score, 3), "matched": matched, "different": other})
+    out.sort(key=lambda c: (-c["score"], c["uuid"]))
+    out = out[:limit]
+    attach_player_info(out)
+    for c in out:
+        c["username"] = (c.get("stats") or {}).get("username")
+    return jsonify({"success": True, "known": total, "weights": {k: round(v, 3) for k, v in weights.items()},
+                    "inferred": inferred, "candidates": out}), 200
 
 
 def attach_player_info(rows: list[dict]) -> None:
@@ -4244,13 +4435,44 @@ def _init_db(path: str) -> None:
     """)
     added = {"rank": "TEXT", "experience": "INTEGER", "losses": "INTEGER", "final_deaths": "INTEGER", "kills": "INTEGER",
              "deaths": "INTEGER", "beds_lost": "INTEGER", "games": "INTEGER", "winstreak": "INTEGER", "bblr": "REAL",
-             "kdr": "REAL", "daily": "TEXT", "weekly": "TEXT", "periods_at": "DATETIME",
+             "kdr": "REAL", "daily": "TEXT", "weekly": "TEXT", "monthly": "TEXT", "periods_at": "DATETIME",
              "winstreak_estimated": "INTEGER"}  # 1: the winstreak is urchin's guess (hypixel hides it), often wrong
     have = columns(con, "player_stats")
     for col, kind in added.items():
         if col not in have:
             con.execute(f"ALTER TABLE player_stats ADD COLUMN {col} {kind}")
     con.execute("CREATE INDEX IF NOT EXISTS player_stats_username ON player_stats(username)")
+
+    # bedwars cosmetics each player has selected (hypixel's stats.Bedwars "active*" fields), for denicking by them.
+    # cosmetics_known: when they were last read, also for players with none selected (a missing slot is the default)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS cosmetics_known (
+            uuid TEXT PRIMARY KEY,
+            updated_at DATETIME NOT NULL
+        )
+    """)
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS player_cosmetic (
+            uuid TEXT NOT NULL,
+            slot TEXT NOT NULL,
+            value TEXT NOT NULL,
+            PRIMARY KEY (uuid, slot)
+        )
+    """)
+    con.execute("CREATE INDEX IF NOT EXISTS player_cosmetic_value ON player_cosmetic(slot, value)")
+    # what each cosmetic looks like in a game, learned from every user's games: a real player whose selected
+    # cosmetic is known showed this key (a kill message's wording, a trail's particle, a death cry's sound).
+    # value "default" = nothing selected in that slot. shared, so nobody has to see every cosmetic themselves
+    con.execute("""
+        CREATE TABLE IF NOT EXISTS cosmetic_signature (
+            slot TEXT NOT NULL,
+            key TEXT NOT NULL,
+            value TEXT NOT NULL,
+            times INTEGER NOT NULL,
+            updated_at DATETIME NOT NULL,
+            PRIMARY KEY (slot, key, value)
+        )
+    """)
 
     con.execute("""
         CREATE TABLE IF NOT EXISTS stat_snapshot (
